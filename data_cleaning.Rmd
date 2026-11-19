@@ -40,7 +40,7 @@ flight_types = cols(
   CancellationCode = col_character()
 )
 
-flights = map(files, function(path) {
+data = map(files, function(path) {
   x = read_csv(path, col_types = flight_types, show_col_types = FALSE)
   if (nrow(problems(x)) > 0L) stop("CSV parsing problems in: ", path)
   x |>
@@ -50,7 +50,21 @@ flights = map(files, function(path) {
     mutate(source_file = basename(path))
 }) |>
   list_rbind()
-stopifnot(nrow(flights) > 0L)
+data = data |>
+  rename_with(~ .x |>
+    str_replace_all("([A-Z]+)([A-Z][a-z])", "\\1_\\2") |>
+    str_replace_all("([a-z0-9])([A-Z])", "\\1_\\2") |>
+    str_to_lower()) |>
+  rename(
+    airline = reporting_airline, date = flight_date, weekday = day_of_week,
+    destination = dest, origin_city = origin_city_name,
+    destination_city = dest_city_name,
+    departure_delay = dep_delay, arrival_delay = arr_delay,
+    scheduled_departure_time = crs_dep_time, departure_time = dep_time,
+    scheduled_arrival_time = crs_arr_time, arrival_time = arr_time,
+    scheduled_duration = crs_elapsed_time, actual_duration = actual_elapsed_time
+  )
+stopifnot(nrow(data) > 0L)
 ```
 
 
@@ -63,33 +77,34 @@ nth_weekday = function(y, m, weekday, n) {
 holidays = map(2023:2025, function(y) {
   tibble(
     holiday = c("Labor Day", "Thanksgiving", "Christmas"),
-    date = c(nth_weekday(y, 9, 1, 1), nth_weekday(y, 11, 4, 4),
+    holiday_date = c(nth_weekday(y, 9, 1, 1), nth_weekday(y, 11, 4, 4),
              make_date(y, 12, 25)),
     window_days = c(0L, 3L, 7L)
   )
 }) |> list_rbind()
 
 holiday_days = holidays |>
-  reframe(FlightDate = date + seq(-window_days, window_days),
-          .by = c(holiday, date, window_days)) |>
-  select(FlightDate, holiday_period = holiday)
+  reframe(date = holiday_date + seq(-window_days, window_days),
+          .by = c(holiday, holiday_date, window_days)) |>
+  select(date, holiday)
 
 ```
 
 ```{r analysis_variables, include=FALSE}
-flights = flights |>
-  left_join(hub_lookup |> mutate(origin_own_hub = TRUE),
-            by = c("Reporting_Airline" = "airline", "Origin" = "airport")) |>
-  left_join(hub_lookup |> mutate(dest_own_hub = TRUE),
-            by = c("Reporting_Airline" = "airline", "Dest" = "airport")) |>
-  left_join(holiday_days, by = "FlightDate") |>
+data = data |>
+  left_join(hub_lookup |> mutate(origin_hub = TRUE),
+            by = c("airline", "origin" = "airport")) |>
+  left_join(hub_lookup |> mutate(destination_hub = TRUE),
+            by = c("airline", "destination" = "airport")) |>
+  left_join(holiday_days, by = "date") |>
   mutate(
-    across(c(Reporting_Airline, Origin, Dest, Year), factor),
-    across(c(origin_own_hub, dest_own_hub), ~ replace_na(.x, FALSE)),
-    holiday_period = factor(replace_na(holiday_period, "Other")),
-    season = factor(if_else(Month == 12, "Winter", "Fall")),
-    dep_time_of_day = cut(
-      (CRSDepTime %/% 100 * 60 + CRSDepTime %% 100) %% 1440,
+    across(c(airline, origin, destination, year), factor),
+    across(c(origin_hub, destination_hub), ~ replace_na(.x, FALSE)),
+    holiday = factor(replace_na(holiday, "No"),
+                     levels = c("No", "Labor Day", "Thanksgiving", "Christmas")),
+    season = factor(if_else(month == 12, "Winter", "Fall")),
+    departure_period = cut(
+      (scheduled_departure_time %/% 100 * 60 + scheduled_departure_time %% 100) %% 1440,
       breaks = c(0, 360, 720, 1080, 1440), right = FALSE,
       labels = c("Night", "Morning", "Afternoon", "Evening"))
   )
@@ -104,39 +119,39 @@ valid_hhmm = function(x) {
   is.na(x) | (x == floor(x) & x >= 0 &
     ((x <= 2359 & x %% 100 < 60) | x == 2400))
 }
-stopifnot(all(map_lgl(flights[c("CRSDepTime", "DepTime", "CRSArrTime", "ArrTime")],
+stopifnot(all(map_lgl(data[c("scheduled_departure_time", "departure_time", "scheduled_arrival_time", "arrival_time")],
                      ~ all(valid_hhmm(.x)))))
 
 clock_hhmm = function(x, zone) {
   as.integer(format(x, format = "%H%M", tz = zone))
 }
 
-time_check = flights |>
-  filter(Cancelled == 0, Diverted == 0) |>
-  left_join(airport_tz, by = c("Origin" = "iata_code")) |>
-  rename(origin_tz = iana_tz) |>
-  left_join(airport_tz, by = c("Dest" = "iata_code")) |>
-  rename(dest_tz = iana_tz)
-stopifnot(!anyNA(time_check$origin_tz), !anyNA(time_check$dest_tz))
+time_check = data |>
+  filter(cancelled == 0, diverted == 0) |>
+  left_join(airport_tz, by = c("origin" = "iata_code")) |>
+  rename(origin_timezone = iana_tz) |>
+  left_join(airport_tz, by = c("destination" = "iata_code")) |>
+  rename(destination_timezone = iana_tz)
+stopifnot(!anyNA(time_check$origin_timezone), !anyNA(time_check$destination_timezone))
 
 time_check = time_check |>
   mutate(
     # Temporary wall-clock representation, then assign the actual origin zone.
-    wall_time = as.POSIXct(FlightDate, tz = "UTC") +
-      (CRSDepTime %/% 100 * 60 + CRSDepTime %% 100) * 60,
-    sched_dep_utc = force_tzs(wall_time, origin_tz, tzone_out = "UTC",
+    wall_time = as.POSIXct(date, tz = "UTC") +
+      (scheduled_departure_time %/% 100 * 60 + scheduled_departure_time %% 100) * 60,
+    sched_dep_utc = force_tzs(wall_time, origin_timezone, tzone_out = "UTC",
                               roll_dst = c("NA", "NA")),
-    dep_utc = sched_dep_utc + DepDelay * 60,
-    sched_arr_utc = sched_dep_utc + CRSElapsedTime * 60,
-    arr_utc = dep_utc + ActualElapsedTime * 60
+    dep_utc = sched_dep_utc + departure_delay * 60,
+    sched_arr_utc = sched_dep_utc + scheduled_duration * 60,
+    arr_utc = dep_utc + actual_duration * 60
   ) |>
-  group_by(origin_tz, dest_tz) |>
+  group_by(origin_timezone, destination_timezone) |>
   mutate(
-    dep_clock_ok = clock_hhmm(dep_utc, first(origin_tz)) == DepTime %% 2400,
-    sched_arr_clock_ok = clock_hhmm(sched_arr_utc, first(dest_tz)) == CRSArrTime %% 2400,
-    arr_clock_ok = clock_hhmm(arr_utc, first(dest_tz)) == ArrTime %% 2400,
+    dep_clock_ok = clock_hhmm(dep_utc, first(origin_timezone)) == departure_time %% 2400,
+    sched_arr_clock_ok = clock_hhmm(sched_arr_utc, first(destination_timezone)) == scheduled_arrival_time %% 2400,
+    arr_clock_ok = clock_hhmm(arr_utc, first(destination_timezone)) == arrival_time %% 2400,
     arr_delay_ok = abs(as.numeric(difftime(arr_utc, sched_arr_utc, units = "mins")) -
-                         ArrDelay) < 0.01
+                         arrival_delay) < 0.01
   ) |>
   ungroup()
 
@@ -152,7 +167,7 @@ following periods:
 - **2023 and 2024:** September–December.
 - **2025:** September–November.
 
-We distinguish the following holiday periods, with all other dates labeled `Other`:
+We distinguish the following holiday periods, with all other dates labeled `No`:
 
 - **Labor Day:** the first Monday in September, holiday only.
 - **Thanksgiving:** the fourth Thursday in November, including three days before and after.
@@ -173,25 +188,24 @@ local time. We join the airport time-zone file to both endpoints, convert the
 scheduled departure to UTC, and reconstruct the remaining timestamps using the
 reported delay and elapsed minutes. This accounts for date changes and daylight
 saving time when checking the recorded local times. Departure periods remain
-based on origin-local time, and `DepDelay` and `ArrDelay` retain their recorded
+based on origin-local time, and `departure_delay` and `arrival_delay` retain their recorded
 values in minutes.
 
-The filtered dataset contains **`r format(nrow(flights), big.mark = ",")` flights**.
-The analysis variables are listed below; original fields and missing values are retained.
+The filtered dataset contains **`r format(nrow(data), big.mark = ",")` flights**.
+The analysis variables are listed below; column names use lowercase snake_case, and missing values remain `NA`.
 
 | Variable | Description | Values / unit |
 |:--|:--|:--|
-| `DepDelay` | Departure delay | Minutes; negative = early |
-| `ArrDelay` | Arrival delay | Minutes; negative = early |
-| `Reporting_Airline` | Reporting airline | AA, DL, UA |
-| `Origin`, `Dest` | Departure / arrival airport | Ten airports listed above |
-| `origin_own_hub`, `dest_own_hub` | Airline's own hub at each endpoint | TRUE / FALSE |
-| `FlightDate` | Scheduled flight date | YYYY-MM-DD |
-| `Year` | Flight year | 2023, 2024, 2025 |
-| `Month` | Flight month | 9, 10, 11, 12 |
-| `DayOfWeek` | Weekday | 1 = Monday, …, 7 = Sunday |
-| `dep_time_of_day` | Scheduled departure period | Night, Morning, Afternoon, Evening |
-| `holiday_period` | Holiday window | Labor Day, Thanksgiving, Christmas, Other |
+| `departure_delay`, `arrival_delay` | Departure / arrival delay | Minutes; negative = early |
+| `airline` | Reporting airline | AA, DL, UA |
+| `origin`, `destination` | Departure / arrival airport | Ten airports listed above |
+| `origin_hub`, `destination_hub` | Airline's own hub at each endpoint | TRUE / FALSE |
+| `date` | Scheduled flight date | YYYY-MM-DD |
+| `year` | Flight year | 2023, 2024, 2025 |
+| `month` | Flight month | 9, 10, 11, 12 |
+| `weekday` | Weekday | 1 = Monday, …, 7 = Sunday |
+| `departure_period` | Scheduled departure period | Night, Morning, Afternoon, Evening |
+| `holiday` | Holiday window | Labor Day, Thanksgiving, Christmas, No |
 | `season` | Season | Fall (Sep–Nov), Winter (Dec) |
-| `WeatherDelay` | Weather-attributed delay | Minutes |
-| `OriginCityName`, `DestCityName` | Departure / arrival city | City names |
+| `weather_delay` | Weather-attributed delay | Minutes |
+| `origin_city`, `destination_city` | Departure / arrival city | City names |

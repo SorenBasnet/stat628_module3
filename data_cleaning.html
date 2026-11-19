@@ -363,7 +363,7 @@ The data cover the following periods:</p>
 <li><strong>2025:</strong> September–November.</li>
 </ul>
 <p>We distinguish the following holiday periods, with all other dates
-labeled <code>Other</code>:</p>
+labeled <code>No</code>:</p>
 <ul>
 <li><strong>Labor Day:</strong> the first Monday in September, holiday
 only.</li>
@@ -389,11 +389,11 @@ endpoints, convert the scheduled departure to UTC, and reconstruct the
 remaining timestamps using the reported delay and elapsed minutes. This
 accounts for date changes and daylight saving time when checking the
 recorded local times. Departure periods remain based on origin-local
-time, and <code>DepDelay</code> and <code>ArrDelay</code> retain their
-recorded values in minutes.</p>
+time, and <code>departure_delay</code> and <code>arrival_delay</code>
+retain their recorded values in minutes.</p>
 <p>The filtered dataset contains <strong>288,109 flights</strong>. The
-analysis variables are listed below; original fields and missing values
-are retained.</p>
+analysis variables are listed below; column names use lowercase
+snake_case, and missing values remain <code>NA</code>.</p>
 <table>
 <colgroup>
 <col width="33%" />
@@ -408,61 +408,56 @@ are retained.</p>
 </tr>
 </thead>
 <tbody>
-<tr class="odd">
-<td align="left"><code>DepDelay</code></td>
-<td align="left">Departure delay</td>
-<td align="left">Minutes; negative = early</td>
-</tr>
-<tr class="even">
-<td align="left"><code>ArrDelay</code></td>
-<td align="left">Arrival delay</td>
+<tr>
+<td align="left"><code>departure_delay</code>, <code>arrival_delay</code></td>
+<td align="left">Departure / arrival delay</td>
 <td align="left">Minutes; negative = early</td>
 </tr>
 <tr class="odd">
-<td align="left"><code>Reporting_Airline</code></td>
+<td align="left"><code>airline</code></td>
 <td align="left">Reporting airline</td>
 <td align="left">AA, DL, UA</td>
 </tr>
 <tr class="even">
-<td align="left"><code>Origin</code>, <code>Dest</code></td>
+<td align="left"><code>origin</code>, <code>destination</code></td>
 <td align="left">Departure / arrival airport</td>
 <td align="left">Ten airports listed above</td>
 </tr>
 <tr class="odd">
-<td align="left"><code>origin_own_hub</code>,
-<code>dest_own_hub</code></td>
+<td align="left"><code>origin_hub</code>,
+<code>destination_hub</code></td>
 <td align="left">Airline’s own hub at each endpoint</td>
 <td align="left">TRUE / FALSE</td>
 </tr>
 <tr class="even">
-<td align="left"><code>FlightDate</code></td>
+<td align="left"><code>date</code></td>
 <td align="left">Scheduled flight date</td>
 <td align="left">YYYY-MM-DD</td>
 </tr>
 <tr class="odd">
-<td align="left"><code>Year</code></td>
+<td align="left"><code>year</code></td>
 <td align="left">Flight year</td>
 <td align="left">2023, 2024, 2025</td>
 </tr>
 <tr class="even">
-<td align="left"><code>Month</code></td>
+<td align="left"><code>month</code></td>
 <td align="left">Flight month</td>
 <td align="left">9, 10, 11, 12</td>
 </tr>
 <tr class="odd">
-<td align="left"><code>DayOfWeek</code></td>
+<td align="left"><code>weekday</code></td>
 <td align="left">Weekday</td>
 <td align="left">1 = Monday, …, 7 = Sunday</td>
 </tr>
 <tr class="even">
-<td align="left"><code>dep_time_of_day</code></td>
+<td align="left"><code>departure_period</code></td>
 <td align="left">Scheduled departure period</td>
 <td align="left">Night, Morning, Afternoon, Evening</td>
 </tr>
 <tr class="odd">
-<td align="left"><code>holiday_period</code></td>
+<td align="left"><code>holiday</code></td>
 <td align="left">Holiday window</td>
-<td align="left">Labor Day, Thanksgiving, Christmas, Other</td>
+<td align="left">Labor Day, Thanksgiving, Christmas, No</td>
 </tr>
 <tr class="even">
 <td align="left"><code>season</code></td>
@@ -470,13 +465,13 @@ are retained.</p>
 <td align="left">Fall (Sep–Nov), Winter (Dec)</td>
 </tr>
 <tr class="odd">
-<td align="left"><code>WeatherDelay</code></td>
+<td align="left"><code>weather_delay</code></td>
 <td align="left">Weather-attributed delay</td>
 <td align="left">Minutes</td>
 </tr>
 <tr class="even">
-<td align="left"><code>OriginCityName</code>,
-<code>DestCityName</code></td>
+<td align="left"><code>origin_city</code>,
+<code>destination_city</code></td>
 <td align="left">Departure / arrival city</td>
 <td align="left">City names</td>
 </tr>
