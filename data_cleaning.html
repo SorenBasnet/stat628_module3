@@ -355,45 +355,114 @@ display: none;
 </div>
 
 
-<p>We consider flights operated by AA, DL, and UA with both origin and
-destination among DFW, ORD, LAX, JFK, MIA, ATL, DEN, SFO, MCO, and LAS.
-The data cover the following periods:</p>
+<p><strong>Filtering data.</strong> We focus on AA, DL, and UA flights
+between the 10 busiest U.S. airports, ranked by <a href="https://www.faa.gov/airports/planning_capacity/passenger_allcargo_stats/passenger/arp-cy2025-commercial-service-enplanements.pdf">2025
+FAA passenger boardings</a>: ATL, DFW, ORD, DEN, LAX, JFK, MCO, LAS,
+MIA, and SFO. We retain flights only when both airports are on this
+list. The data cover September–December in 2023 and 2024 and
+September–November in 2025.</p>
+<p><strong>Processing variables.</strong> We use the following windows
+to define <code>holiday</code> and label all other dates
+<code>No</code>:</p>
 <ul>
-<li><strong>2023 and 2024:</strong> September–December.</li>
-<li><strong>2025:</strong> September–November.</li>
+<li><strong>Labor Day:</strong> the first Monday in September, with only
+the holiday included.</li>
+<li><strong>Thanksgiving:</strong> the fourth Thursday in November, with
+3 days on either side.</li>
+<li><strong>Christmas:</strong> December 25, with 7 days on either
+side.</li>
 </ul>
-<p>We distinguish the following holiday periods, with all other dates
-labeled <code>No</code>:</p>
-<ul>
-<li><strong>Labor Day:</strong> the first Monday in September, holiday
-only.</li>
-<li><strong>Thanksgiving:</strong> the fourth Thursday in November,
-including three days before and after.</li>
-<li><strong>Christmas:</strong> December 25, including seven days before
-and after.</li>
-</ul>
-<p>Own-hub status follows these lists:</p>
+<p>We use these hub lists:</p>
 <ul>
 <li><strong>AA:</strong> DFW, ORD, LAX, JFK, MIA.</li>
 <li><strong>DL:</strong> ATL, LAX, JFK.</li>
 <li><strong>UA:</strong> DEN, ORD, LAX, SFO.</li>
-<li><strong>MCO and LAS:</strong> not hubs for any of the three
-airlines.</li>
+<li><strong>Others:</strong> MCO, LAS.</li>
 </ul>
-<p>Departure periods use scheduled origin-local time: Night
-(00:00–05:59), Morning (06:00–11:59), Afternoon (12:00–17:59), and
-Evening (18:00–23:59).</p>
-<p>Departure and arrival clock times are recorded in their respective
-airport’s local time. We join the airport time-zone file to both
-endpoints, convert the scheduled departure to UTC, and reconstruct the
-remaining timestamps using the reported delay and elapsed minutes. This
-accounts for date changes and daylight saving time when checking the
-recorded local times. Departure periods remain based on origin-local
-time, and <code>departure_delay</code> and <code>arrival_delay</code>
-retain their recorded values in minutes.</p>
-<p>The filtered dataset contains <strong>288,109 flights</strong>. The
-analysis variables are listed below; column names use lowercase
-snake_case, and missing values remain <code>NA</code>.</p>
+<p>Departure and arrival times use local time at each airport. We
+convert the scheduled departure to UTC using its date and airport time
+zone. We then add the recorded delays and flight durations to get the
+other UTC times. This also handles flights that arrive the next day.
+When daylight saving time ends, the same local time occurs twice. For
+two flights, we used the scheduled arrival time and duration to choose
+the correct UTC time.</p>
+<p><code>departure_period</code> uses local time at the origin airport.
+The groups are Night (00:00–05:59), Morning (06:00–11:59), Afternoon
+(12:00–17:59), and Evening (18:00–23:59).</p>
+<p>We calculate
+<code>flight_duration = arrival_utc − departure_utc</code> in minutes.
+For completed flights, we also check that
+<code>flight_duration = taxi_out + air_time + taxi_in</code>.</p>
+<p>We removed 2 flights because their recorded clock times did not agree
+with the times reconstructed from the reported delays and durations.
+These variables should satisfy a certain relationship, like:
+<code>Actual Departure Time = Scheduled Departure Time + Departure Delay</code>.
+The table shows each conflicting time in the airport’s local time.</p>
+<table>
+<colgroup>
+<col width="16%" />
+<col width="10%" />
+<col width="11%" />
+<col width="26%" />
+<col width="13%" />
+<col width="20%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th align="left">Date</th>
+<th align="left">Flight</th>
+<th align="left">Route</th>
+<th align="left">Time</th>
+<th align="left">Recorded</th>
+<th align="left">Reconstructed</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td align="left">2023-10-30</td>
+<td align="left">DL 429</td>
+<td align="left">JFK–LAX</td>
+<td align="left">Actual arrival</td>
+<td align="left">13:29</td>
+<td align="left">13:27</td>
+</tr>
+<tr class="even">
+<td align="left">2023-10-30</td>
+<td align="left">DL 429</td>
+<td align="left">JFK–LAX</td>
+<td align="left">Scheduled arrival</td>
+<td align="left">22:35</td>
+<td align="left">22:33</td>
+</tr>
+<tr class="odd">
+<td align="left">2025-11-01</td>
+<td align="left">DL 807</td>
+<td align="left">LAS–JFK</td>
+<td align="left">Actual arrival</td>
+<td align="left">15:59</td>
+<td align="left">14:59</td>
+</tr>
+<tr class="even">
+<td align="left">2025-11-01</td>
+<td align="left">DL 807</td>
+<td align="left">LAS–JFK</td>
+<td align="left">Actual departure</td>
+<td align="left">08:01</td>
+<td align="left">07:01</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Checking missing values.</strong> The final dataset contains
+<strong>288,107 flights</strong>. We checked all 27 columns. Apart from
+the missing values described below, all fields are complete.</p>
+<p>Actual times, delays, and durations are missing only for cancelled or
+diverted flights. These values remain <code>NA</code>.</p>
+<p><code>weather_delay</code> is missing for 236,008 completed flights
+that arrived less than 15 minutes late. <a href="https://www.transtats.bts.gov/OT_Delay/OT_DelayCause1.asp">BTS</a>
+requires delay causes only for arrivals at least 15 minutes late. A
+blank value therefore does not mean zero weather delay. Another 2,205
+values are missing for cancelled or diverted flights. All these values
+remain <code>NA</code>.</p>
 <table>
 <colgroup>
 <col width="33%" />
@@ -408,20 +477,27 @@ snake_case, and missing values remain <code>NA</code>.</p>
 </tr>
 </thead>
 <tbody>
-<tr>
-<td align="left"><code>departure_delay</code>, <code>arrival_delay</code></td>
+<tr class="odd">
+<td align="left"><code>departure_delay</code>,
+<code>arrival_delay</code></td>
 <td align="left">Departure / arrival delay</td>
 <td align="left">Minutes; negative = early</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td align="left"><code>airline</code></td>
 <td align="left">Reporting airline</td>
 <td align="left">AA, DL, UA</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td align="left"><code>origin</code>, <code>destination</code></td>
 <td align="left">Departure / arrival airport</td>
 <td align="left">Ten airports listed above</td>
+</tr>
+<tr class="even">
+<td align="left"><code>origin_elevation</code>,
+<code>destination_elevation</code></td>
+<td align="left">Departure / arrival airport elevation</td>
+<td align="left">Feet above sea level</td>
 </tr>
 <tr class="odd">
 <td align="left"><code>origin_hub</code>,
@@ -440,16 +516,6 @@ snake_case, and missing values remain <code>NA</code>.</p>
 <td align="left">2023, 2024, 2025</td>
 </tr>
 <tr class="even">
-<td align="left"><code>month</code></td>
-<td align="left">Flight month</td>
-<td align="left">9, 10, 11, 12</td>
-</tr>
-<tr class="odd">
-<td align="left"><code>weekday</code></td>
-<td align="left">Weekday</td>
-<td align="left">1 = Monday, …, 7 = Sunday</td>
-</tr>
-<tr class="even">
 <td align="left"><code>departure_period</code></td>
 <td align="left">Scheduled departure period</td>
 <td align="left">Night, Morning, Afternoon, Evening</td>
@@ -465,15 +531,47 @@ snake_case, and missing values remain <code>NA</code>.</p>
 <td align="left">Fall (Sep–Nov), Winter (Dec)</td>
 </tr>
 <tr class="odd">
-<td align="left"><code>weather_delay</code></td>
-<td align="left">Weather-attributed delay</td>
+<td align="left"><code>scheduled_departure_time</code>,
+<code>scheduled_arrival_time</code></td>
+<td align="left">Scheduled departure / arrival time</td>
+<td align="left">Local HHMM</td>
+</tr>
+<tr class="even">
+<td align="left"><code>scheduled_departure_utc</code>,
+<code>scheduled_arrival_utc</code></td>
+<td align="left">Scheduled gate departure / arrival</td>
+<td align="left">UTC date-time</td>
+</tr>
+<tr class="odd">
+<td align="left"><code>departure_utc</code>,
+<code>arrival_utc</code></td>
+<td align="left">Actual gate departure / arrival</td>
+<td align="left">UTC date-time</td>
+</tr>
+<tr class="even">
+<td align="left"><code>taxi_out</code>, <code>taxi_in</code></td>
+<td align="left">Gate to takeoff / landing to gate</td>
+<td align="left">Minutes</td>
+</tr>
+<tr class="odd">
+<td align="left"><code>air_time</code></td>
+<td align="left">Takeoff to landing</td>
 <td align="left">Minutes</td>
 </tr>
 <tr class="even">
-<td align="left"><code>origin_city</code>,
-<code>destination_city</code></td>
-<td align="left">Departure / arrival city</td>
-<td align="left">City names</td>
+<td align="left"><code>flight_duration</code></td>
+<td align="left">Actual gate-to-gate duration</td>
+<td align="left">Minutes</td>
+</tr>
+<tr class="odd">
+<td align="left"><code>weather_delay</code></td>
+<td align="left">Delay attributed to weather</td>
+<td align="left">Minutes</td>
+</tr>
+<tr class="even">
+<td align="left"><code>cancelled</code>, <code>diverted</code></td>
+<td align="left">Cancellation / diversion status</td>
+<td align="left">0 = No, 1 = Yes</td>
 </tr>
 </tbody>
 </table>
