@@ -12,7 +12,7 @@ knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
 
 
 ```{r read_flights, include=FALSE}
-data_dir = "stat628_airplanes/"
+data_dir = "data/"
 airlines_keep = c("AA", "DL", "UA")
 airports_keep = c("DFW", "ORD", "LAX", "JFK", "MIA", "ATL",
                   "DEN", "SFO", "MCO", "LAS")
@@ -106,7 +106,7 @@ data = data |>
     departure_period = cut(
       (scheduled_departure_time %/% 100 * 60 + scheduled_departure_time %% 100) %% 1440,
       breaks = c(0, 360, 720, 1080, 1440), right = FALSE,
-      labels = c("Night", "Morning", "Afternoon", "Evening"))
+      labels = c("Night", "Morning", "Afternoon", "Evening")), 
   )
 ```
 
@@ -187,7 +187,7 @@ data = time_check |>
          scheduled_departure_time, scheduled_arrival_time,
          scheduled_departure_utc, scheduled_arrival_utc, departure_utc, arrival_utc,
          departure_delay, arrival_delay, taxi_out, taxi_in, air_time,
-         flight_duration, weather_delay, cancelled, diverted)
+         flight_duration, weather_delay, cancelled, diverted, distance)
 
 airport_elevation = read_csv(file.path(data_dir, "airports_elevation.csv"),
                              show_col_types = FALSE) |>
@@ -289,6 +289,11 @@ bind_rows(
 ) |>
   arrange(Date, Time) |>
   knitr::kable()
+```
+
+```{r, include=FALSE}
+#save the data set 
+write.csv(data, file = "data/data.csv", row.names = FALSE)
 ```
 
 **Checking missing values.** The final dataset contains **`r format(nrow(data), big.mark = ",")` flights**.
