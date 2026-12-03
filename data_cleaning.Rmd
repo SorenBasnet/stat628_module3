@@ -12,7 +12,7 @@ knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
 
 
 ```{r read_flights, include=FALSE}
-data_dir = "data/"
+data_dir = "stat628_airplanes/"
 airlines_keep = c("AA", "DL", "UA")
 airports_keep = c("DFW", "ORD", "LAX", "JFK", "MIA", "ATL",
                   "DEN", "SFO", "MCO", "LAS")
@@ -182,12 +182,14 @@ time_issues = time_check |>
 data = time_check |>
   filter(!(cancelled == 0 & diverted == 0 &
              if_any(ends_with("_ok"), ~ !is.na(.x) & !.x))) |>
-  select(date, airline, origin, destination, origin_hub, destination_hub,
-         year, departure_period, holiday, season,
-         scheduled_departure_time, scheduled_arrival_time,
-         scheduled_departure_utc, scheduled_arrival_utc, departure_utc, arrival_utc,
-         departure_delay, arrival_delay, taxi_out, taxi_in, air_time,
-         flight_duration, weather_delay, cancelled, diverted, distance)
+  select(date, airline, flight_number_reporting_airline, origin, destination,
+       origin_hub, destination_hub,
+       year, departure_period, holiday, season,
+       scheduled_departure_time, scheduled_arrival_time, scheduled_duration, distance,
+       scheduled_departure_utc, scheduled_arrival_utc, departure_utc, arrival_utc,
+       departure_delay, arrival_delay, taxi_out, taxi_in, air_time,
+       flight_duration, carrier_delay, weather_delay, nas_delay,
+       security_delay, late_aircraft_delay, cancellation_code, cancelled, diverted)
 
 airport_elevation = read_csv(file.path(data_dir, "airports_elevation.csv"),
                              show_col_types = FALSE) |>
@@ -220,7 +222,7 @@ value_checks = c(
  holiday=all(as.character(data$holiday)==replace_na(holiday_days$holiday[match(data$date,holiday_days$date)],'No')),
  season=all(as.character(data$season)==if_else(month(data$date)==12,'Winter','Fall')),
  periods=all(as.character(data$departure_period)==as.character(cut((data$scheduled_departure_time%/%100*60+data$scheduled_departure_time%%100)%%1440,c(0,360,720,1080,1440),right=FALSE,labels=c('Night','Morning','Afternoon','Evening')))),
- duration_nonnegative=all(unlist(data[c('taxi_out','taxi_in','air_time','flight_duration','weather_delay')])>=0,na.rm=TRUE),
+ duration_nonnegative=all(unlist(data[c('taxi_out','taxi_in','air_time','flight_duration','scheduled_duration','distance','carrier_delay','weather_delay','nas_delay','security_delay','late_aircraft_delay')])>=0,na.rm=TRUE),
  finite_numbers=all(vapply(data |> select(where(is.numeric)),function(x) all(is.finite(x)|is.na(x)),logical(1)))
 )
 stopifnot(all(value_checks))
@@ -293,21 +295,28 @@ bind_rows(
 
 ```{r, include=FALSE}
 #save the data set 
-write.csv(data, file = "data/data.csv", row.names = FALSE)
+write.csv(data, file = file.path(data_dir, "data.csv"), row.names = FALSE)
+saveRDS(data, file = file.path(data_dir, "cleaned_flights.rds"))
 ```
 
 **Checking missing values.** The final dataset contains **`r format(nrow(data), big.mark = ",")` flights**.
-We checked all 27 columns. Apart from the missing values described below, all
+We checked all `r ncol(data)` columns. Apart from the missing values described below, all
 fields are complete.
 
 Actual times, delays, and durations are missing only for cancelled or diverted
 flights. These values remain `NA`.
 
-`weather_delay` is missing for 236,008 completed flights that arrived less than
-15 minutes late. [BTS](https://www.transtats.bts.gov/OT_Delay/OT_DelayCause1.asp)
+The five delay cause columns (`carrier_delay`, `weather_delay`, `nas_delay`,
+`security_delay`, `late_aircraft_delay`) are missing for
+`r format(sum(data$cancelled == 0 & data$diverted == 0 & is.na(data$weather_delay)), big.mark = ",")`
+completed flights that arrived less than 15 minutes late.
+[BTS](https://www.transtats.bts.gov/OT_Delay/OT_DelayCause1.asp)
 requires delay causes only for arrivals at least 15 minutes late. A blank value
-therefore does not mean zero weather delay. Another 2,205 values are missing for
-cancelled or diverted flights. All these values remain `NA`.
+therefore does not mean zero delay. Another
+`r format(sum((data$cancelled == 1 | data$diverted == 1) & is.na(data$weather_delay)), big.mark = ",")`
+values are missing for cancelled or diverted flights. All these values remain `NA`.
+
+`cancellation_code` is recorded only for cancelled flights and is blank otherwise.
 
 | Variable | Description | Values / unit |
 |:--|:--|:--|
@@ -327,5 +336,9 @@ cancelled or diverted flights. All these values remain `NA`.
 | `taxi_out`, `taxi_in` | Gate to takeoff / landing to gate | Minutes |
 | `air_time` | Takeoff to landing | Minutes |
 | `flight_duration` | Actual gate-to-gate duration | Minutes |
-| `weather_delay` | Delay attributed to weather | Minutes |
+| `flight_number_reporting_airline` | Flight number | Integer |
+| `scheduled_duration` | Scheduled gate-to-gate duration | Minutes |
+| `distance` | Distance between airports | Miles |
+| `carrier_delay`, `weather_delay`, `nas_delay`, `security_delay`, `late_aircraft_delay` | Delay attributed to each cause (carrier, weather, National Air System, security, late-arriving aircraft) | Minutes |
+| `cancellation_code` | Reason for cancellation | A = carrier, B = weather, C = National Air System, D = security |
 | `cancelled`, `diverted` | Cancellation / diversion status | 0 = No, 1 = Yes |
