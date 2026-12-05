@@ -1,0 +1,934 @@
+---
+title: "Departure models: on-time probability and delay minutes"
+output: html_document
+date: "2026-12-04"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, fig.width = 8, fig.height = 4.5)
+```
+
+# 0. Setup
+
+```{r libraries}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(quantreg)
+library(pROC)
+library(sandwich)
+```
+
+All derived variables are created by one function, `add_features()`. We apply it once to the full data, so the training data, the validation data, the cross-validation folds, the final fit and the app all use the same definitions.
+
+```{r helpers}
+# "hhmm" local clock time (e.g. 1745) -> decimal hour (17.75)
+to_hour = function(hhmm) {
+  (hhmm %/% 100 + (hhmm %% 100) / 60) %% 24
+}
+
+add_features = function(df) {
+  df |>
+    mutate(
+      dep_hour = to_hour(scheduled_departure_time),
+      arr_hour = to_hour(scheduled_arrival_time),
+      weekday  = factor(lubridate::wday(date, week_start = 1), levels = 1:7,
+                        labels = c("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")),
+
+      # periodic (Fourier) time terms: the same value at 0:00 and 24:00
+      dep_sin24 = sin(2 * pi * dep_hour / 24), dep_cos24 = cos(2 * pi * dep_hour / 24),
+      dep_sin12 = sin(4 * pi * dep_hour / 24), dep_cos12 = cos(4 * pi * dep_hour / 24),
+      arr_sin24 = sin(2 * pi * arr_hour / 24), arr_cos24 = cos(2 * pi * arr_hour / 24),
+      arr_sin12 = sin(4 * pi * arr_hour / 24), arr_cos12 = cos(4 * pi * arr_hour / 24),
+
+      # holiday codings
+      .wd = lubridate::wday(date, week_start = 1),   # Thu = 4
+      .dd = lubridate::day(date),
+      .h  = as.character(holiday),
+      # final coding: both holidays split; "before" includes the holiday itself
+      holiday_period = case_when(
+        .h == "Thanksgiving" & .wd <= 4 ~ "Thanksgiving before",
+        .h == "Thanksgiving"            ~ "Thanksgiving after",
+        .h == "Christmas" & .dd <= 25   ~ "Christmas before",
+        .h == "Christmas"               ~ "Christmas after",
+        TRUE                            ~ .h
+      ),
+      # comparison codings
+      holiday_xmas = case_when(           # only Christmas split
+        .h == "Christmas" & .dd <= 25 ~ "Christmas before",
+        .h == "Christmas"             ~ "Christmas after",
+        TRUE                          ~ .h
+      ),
+      holiday_days = case_when(           # both split, plus the holiday days themselves
+        .h == "Thanksgiving" & .wd == 4 ~ "Thanksgiving Day",
+        .h == "Christmas" & .dd == 25   ~ "Christmas Day",
+        TRUE                            ~ holiday_period
+      ),
+      holiday_period = factor(holiday_period, levels = c(
+        "No", "Labor Day", "Thanksgiving before", "Thanksgiving after",
+        "Christmas before", "Christmas after")),
+      holiday_xmas = factor(holiday_xmas, levels = c(
+        "No", "Labor Day", "Thanksgiving", "Christmas before", "Christmas after")),
+      holiday_days = factor(holiday_days, levels = c(
+        "No", "Labor Day", "Thanksgiving before", "Thanksgiving Day", "Thanksgiving after",
+        "Christmas before", "Christmas Day", "Christmas after")),
+
+      month = factor(lubridate::month(date), levels = 9:12,
+                     labels = c("Sep", "Oct", "Nov", "Dec"))
+    ) |>
+    select(-.wd, -.dd, -.h)
+}
+
+# scores for the on-time probability
+eval_p = function(y, p) {
+  c(brier   = mean((p - y)^2),
+    logloss = -mean(y * log(p) + (1 - y) * log(1 - p)),
+    auc     = as.numeric(pROC::auc(y, p, quiet = TRUE)))
+}
+
+# pinball (quantile) loss
+pinball = function(y, q, tau) mean(pmax(tau * (y - q), (tau - 1) * (y - q)))
+
+taus = c(0.05, 0.50, 0.95)
+
+# formatting helpers for the text
+pct = function(x, d = 1) paste0(formatC(100 * x, format = "f", digits = d), "%")
+num = function(x) format(x, big.mark = ",")
+```
+
+# 1. Data
+
+We model departures that were not cancelled and have a recorded departure delay. A departure is on time if it left less than 15 minutes after the scheduled time.
+
+```{r data}
+flights = readRDS("stat628_airplanes/cleaned_flights.rds")
+
+dep_data = flights |>
+  filter(cancelled == 0, !is.na(departure_delay)) |>
+  mutate(dep_on_time = departure_delay < 15) |>
+  add_features() |>
+  mutate(row_id = row_number())
+
+stopifnot(!anyNA(dep_data$holiday_period), !anyNA(dep_data$holiday_days))
+
+dep_data |>
+  summarise(
+    original_flights  = nrow(flights),
+    departure_flights = n(),
+    diverted_kept     = sum(diverted == 1),
+    on_time_pct       = round(100 * mean(dep_on_time), 2),
+    delayed_pct       = round(100 * mean(!dep_on_time), 2)
+  )
+```
+The delay distribution is strongly right-skewed, with a few very long delays. We use quantile regression to estimate the median and an asymmetric prediction interval without assuming normally distributed delays.
+```{r delay-distribution}
+dep_data |>
+  summarise(
+    min_delay    = min(departure_delay),
+    p05          = quantile(departure_delay, 0.05),
+    median_delay = median(departure_delay),
+    mean_delay   = mean(departure_delay),
+    p95          = quantile(departure_delay, 0.95),
+    p99          = quantile(departure_delay, 0.99),
+    max_delay    = max(departure_delay)
+  )
+
+# Inspect the five largest reported departure delays
+dep_data |>
+  arrange(desc(departure_delay)) |>
+  select(date, airline, origin, destination,
+         scheduled_departure_utc, departure_utc, departure_delay) |>
+  slice_head(n = 5)
+```
+
+**Data splits.**
+
+- **Training data:** flights before December 1, 2024.
+- **Validation data:** December 2024. We use it for the final checks of the selected model.
+- **Rolling cross-validation:** we predict October, November and December 2024 in turn, each time training on all earlier flights. We do not predict September 2024, because the model would then have no 2024 flights to estimate the 2024 year effect. 2025 flights are not used for model selection.
+- **Final fit:** all flights, including 2025, for the app.
+
+```{r splits}
+dep_dev   = dep_data |> filter(date < as.Date("2024-12-01"))
+dep_dec24 = dep_data |> filter(date >= as.Date("2024-12-01"), date < as.Date("2025-01-01"))
+cv_data   = dep_data |> filter(date < as.Date("2025-01-01"))
+
+bind_rows(
+  dep_dev   |> summarise(sample = "Training", flights = n(),
+                         first_date = min(date), last_date = max(date)),
+  dep_dec24 |> summarise(sample = "Validation (Dec 2024)", flights = n(),
+                         first_date = min(date), last_date = max(date)),
+  dep_data  |> summarise(sample = "Final fit (all)", flights = n(),
+                         first_date = min(date), last_date = max(date))
+)
+```
+
+# 2. Exploration (training data only)
+
+## 2.1 Scheduled departure time
+
+```{r dep-time-plots}
+slot_rate = function(hour, y, width = 0.5) {
+  tibble(slot = floor(hour / width) * width, y = y) |>
+    group_by(slot) |>
+    summarise(
+      flights = n(),
+      rate = mean(y),
+      .groups = "drop"
+    )
+}
+
+# Clock-time axis that starts at `start`
+clock_axis = function(start) {
+  clock = seq(0, 21, 3)
+  scale_x_continuous(
+    breaks = (clock - start) %% 24,
+    labels = paste0(clock, ":00"),
+    limits = c(0, 24)
+  )
+}
+
+# Hourly on-time departure rates by airline
+dep_dev |>
+  group_by(airline) |>
+  group_modify(~ slot_rate(.x$dep_hour, .x$dep_on_time, width = 1)) |>
+  ungroup() |>
+  ggplot(aes(slot, rate, colour = airline)) +
+  geom_line() +
+  geom_point(aes(size = flights)) +
+  clock_axis(0) +
+  scale_y_continuous(labels = scales::label_percent()) +
+  labs(
+    x = "Scheduled departure time (local hour)",
+    y = "On-time departure rate",
+    colour = "Airline",
+    size = "Flights"
+  ) +
+  theme_minimal()
+```
+
+On-time departure rates generally declined from morning to evening and recovered late at night. The airlines showed broadly similar patterns, with AA having lower rates in many well-sampled time slots.
+
+## 2.2 Scheduled arrival time
+
+```{r arr-time-plot}
+# Departure on-time rates by scheduled arrival hour and airline
+dep_dev |>
+  group_by(airline) |>
+  group_modify(~ slot_rate(.x$arr_hour, .x$dep_on_time, width = 1)) |>
+  ungroup() |>
+  ggplot(aes(slot, rate, colour = airline)) +
+  geom_line() +
+  geom_point(aes(size = flights)) +
+  clock_axis(0) +
+  scale_y_continuous(labels = scales::label_percent()) +
+  labs(
+    x = "Scheduled arrival time (local hour)",
+    y = "On-time departure rate",
+    colour = "Airline",
+    size = "Flights"
+  ) +
+  theme_minimal()
+```
+
+The plot shows observed departure on-time rates by scheduled arrival hour for each airline. Point size indicates the number of flights. These patterns also reflect differences in departure times, routes and other flight characteristics.
+
+## 2.3 Hubs and day of the week
+
+```{r hubs-weekday}
+dep_dev |>
+  group_by(airline, origin_hub) |>
+  summarise(flights      = n(),
+            on_time_pct  = round(100 * mean(dep_on_time), 1),
+            median_delay = median(departure_delay),
+            p95_delay    = round(quantile(departure_delay, 0.95), 1),
+            .groups = "drop")
+
+dep_dev |>
+  group_by(weekday) |>
+  summarise(flights      = n(),
+            on_time_pct  = round(100 * mean(dep_on_time), 1),
+            median_delay = median(departure_delay),
+            p95_delay    = round(quantile(departure_delay, 0.95), 1),
+            .groups = "drop")
+```
+
+For each airline, departures from its own hubs were less often on time than its other departures. On-time rates also differ by day of the week, with Tuesday and Wednesday the best days.
+
+## 2.4 Holidays
+
+The cleaned data mark Labor Day (1 day), a Thanksgiving window (Monday–Sunday of Thanksgiving week) and a Christmas window (December 18–31). Here we split each window into the days before the holiday, the holiday itself, and the days after.
+
+```{r holiday-explore}
+hol_explore = dep_dev |>
+  filter(holiday %in% c("Thanksgiving", "Christmas")) |>
+  mutate(part = case_when(
+    holiday_days %in% c("Thanksgiving Day", "Christmas Day") ~ "Holiday",
+    grepl("before", holiday_days)                            ~ "Before",
+    TRUE                                                     ~ "After"),
+    part = factor(part, levels = c("Before", "Holiday", "After"))) |>
+  group_by(holiday, year, part) |>
+  summarise(flights = n(), on_time_pct = round(100 * mean(dep_on_time), 1),
+            .groups = "drop")
+
+hol_explore
+
+normal_sunday = dep_dev |> filter(holiday == "No", weekday == "Sun") |>
+  summarise(rate = mean(dep_on_time)) |> pull(rate)
+tg_sunday = dep_dev |> filter(holiday == "Thanksgiving", weekday == "Sun") |>
+  summarise(rate = mean(dep_on_time), flights = n())
+```
+
+Both holidays show the same pattern: the holiday itself has the highest on-time rate and the days after the holiday (the return trips) have the lowest. The training data contain Christmas 2023 and Thanksgiving 2023 and 2024 (December 1, 2024, the Sunday after Thanksgiving, is in the validation month). The low rate after Thanksgiving may not be only a weekend effect: the Sunday after Thanksgiving 2023 had an on-time rate of `r pct(tg_sunday$rate)` (`r num(tg_sunday$flights)` flights), compared with `r pct(normal_sunday)` on a normal Sunday.
+
+Each holiday day has only about 500–700 flights per year, so a separate effect for the holiday day itself would be estimated from very few flights. We compare four codings in Section 3.2:
+
+- H0: one level per holiday (no split)
+- H1: Christmas split into before (Dec 18–25) and after (Dec 26–31)
+- H2: both holidays split with the same rule: "before" runs up to and includes the holiday, "after" is the remaining days
+- H3: H2 plus separate levels for Thanksgiving Day and Christmas Day
+
+```{r airline-holiday}
+dep_dev |>
+  group_by(airline, holiday_period) |>
+  summarise(flights = n(), on_time = mean(dep_on_time), .groups = "drop") |>
+  group_by(airline) |>
+  mutate(diff_vs_normal = round(on_time - on_time[holiday_period == "No"], 3),
+         on_time = round(on_time, 3)) |>
+  ungroup() |>
+  print(n = Inf)
+```
+
+The holiday effects differ by airline, but each Christmas level is based on one year only. We test an airline-by-holiday interaction in Section 3.3.
+
+## 2.5 Month and distance
+
+```{r month}
+dep_dev |>
+  group_by(year, month) |>
+  summarise(flights = n(), on_time = round(mean(dep_on_time), 3), .groups = "drop")
+
+# excluding holiday periods
+dep_dev |>
+  filter(holiday == "No") |>
+  group_by(year, month) |>
+  summarise(flights = n(), on_time = round(mean(dep_on_time), 3), .groups = "drop")
+```
+
+September was worse than October in both years, but November was better than October in 2023 and worse in 2024, also after removing Thanksgiving. The month pattern is not stable across years. December in the training data comes from 2023 only. Month is a candidate, tested in Section 3.3.
+
+```{r distance}
+# is distance fixed within a route?
+dep_dev |>
+  group_by(origin, destination) |>
+  summarise(n_dist = n_distinct(distance), .groups = "drop") |>
+  count(n_dist, name = "routes")
+
+cor_dist_dur = cor(dep_dev$distance, dep_dev$scheduled_duration)
+
+dep_dev |>
+  mutate(dist_group = ntile(distance, 10)) |>
+  group_by(dist_group) |>
+  summarise(min_miles = min(distance), max_miles = max(distance),
+            flights = n(), on_time = round(mean(dep_on_time), 3), .groups = "drop")
+```
+
+Each route has a single distance, so distance only adds route-level information on top of origin and destination. The on-time rate shows no trend across distance groups, and distance is almost the same information as scheduled duration (correlation `r round(cor_dist_dur, 3)`). We do not add both, because they carry almost the same information. Since distance is fixed within a route, we test distance and scheduled duration separately in Section 3.3, after adjusting for origin and destination.
+
+**Candidates from the exploration:** the form of the time terms, the holiday coding, month, route, airline × departure time, airline × hub and airline × holiday.
+
+# 3. Model selection (rolling cross-validation)
+
+For each candidate specification, we fit a logistic regression for the probability of on-time departure and quantile regressions for the 5th, 50th, and 95th percentiles of departure delay, using the same predictors. We evaluate flights in October, November, and December 2024 in separate folds. Each model is fitted using only flights before the corresponding validation month.
+
+We evaluate probability predictions using the Brier score, log loss, and AUC. For delay predictions, we report the mean absolute error of the predicted median, pinball loss at the 95th percentile, coverage and average width of the nominal 90% prediction interval, and the number of quantile crossings. We compare performance across months and consider model simplicity when the differences are small.
+
+```{r cv-engine}
+cv_folds  = as.Date(c("2024-10-01", "2024-11-01", "2024-12-01"))
+cache_dir = file.path("stat628_airplanes", "cv_cache")
+dir.create(cache_dir, showWarnings = FALSE, recursive = TRUE)
+data_key  = c(nrow(cv_data), sum(cv_data$departure_delay))
+
+run_cv = function(name, rhs) {
+  file = file.path(cache_dir, paste0(name, ".rds"))
+  if (file.exists(file)) {
+    old = readRDS(file)
+    if (identical(old$rhs, rhs) && identical(old$data_key, data_key)) return(old$pred)
+  }
+  pred = list()
+  for (k in seq_along(cv_folds)) {
+    start = cv_folds[k]
+    end   = seq(start, by = "1 month", length.out = 2)[2]
+    train = cv_data |> filter(date < start)
+    test  = cv_data |> filter(date >= start, date < end)
+    fit_p = glm(as.formula(paste("dep_on_time ~", rhs)), family = binomial, data = train)
+    fit_q = rq(as.formula(paste("departure_delay ~", rhs)), tau = taus,
+               data = train, method = "fn")
+    q = predict(fit_q, newdata = test)
+    pred[[k]] = tibble(row_id = test$row_id, test_month = format(start, "%Y-%m"),
+                       p = predict(fit_p, newdata = test, type = "response"),
+                       q05 = q[, 1], q50 = q[, 2], q95 = q[, 3],
+                       na_coef = sum(is.na(coef(fit_p))))
+  }
+  pred = bind_rows(pred)
+  saveRDS(list(rhs = rhs, data_key = data_key, pred = pred), file)
+  pred
+}
+
+cv_outcomes = cv_data |>
+  select(row_id, dep_on_time, departure_delay, holiday, holiday_days)
+
+# scores by test month; `keep` selects a subset of test flights
+score_cv = function(preds, keep = function(df) rep(TRUE, nrow(df))) {
+  bind_rows(lapply(names(preds), function(m) {
+    preds[[m]] |>
+      left_join(cv_outcomes, by = "row_id") |>
+      filter(keep(pick(everything()))) |>
+      group_by(test_month) |>
+      summarise(
+        n         = n(),
+        brier     = mean((p - dep_on_time)^2),
+        logloss   = -mean(dep_on_time * log(p) + (1 - dep_on_time) * log(1 - p)),
+        auc       = as.numeric(pROC::auc(as.numeric(dep_on_time), p, quiet = TRUE)),
+        mae50     = mean(abs(departure_delay - q50)),
+        loss95    = pinball(departure_delay, q95, 0.95),
+        coverage  = mean(departure_delay >= q05 & departure_delay <= q95),
+        width     = mean(q95 - q05),
+        crossings = sum(q05 > q50 | q50 > q95),
+        .groups = "drop") |>
+      mutate(model = m, .before = 1)
+  }))
+}
+
+# overall scores weighted by flights; differences relative to `ref`
+summarise_cv = function(scores, ref) {
+  scores |>
+    group_by(model) |>
+    summarise(across(c(brier, logloss, mae50, loss95, coverage, width),
+                     ~ weighted.mean(.x, n)),
+              auc = mean(auc), crossings = sum(crossings), n = sum(n),
+              .groups = "drop") |>
+    mutate(brier_vs_ref  = brier  - brier[model  == ref],
+           loss95_vs_ref = loss95 - loss95[model == ref]) |>
+    arrange(brier)
+}
+
+show_overall = function(tab) {
+  tab |>
+    mutate(brier_vs_ref  = sprintf("%+.5f", brier_vs_ref),
+           loss95_vs_ref = sprintf("%+.3f", loss95_vs_ref)) |>
+    knitr::kable(digits = c(0, 5, 5, 3, 3, 3, 1, 4, 0, 0, 0, 0))
+}
+
+show_by_month = function(scores) {
+  scores |>
+    select(model, test_month, brier, loss95, coverage) |>
+    pivot_wider(names_from = test_month, values_from = c(brier, loss95, coverage)) |>
+    knitr::kable(digits = 4)
+}
+
+time_four = "dep_sin24 + dep_cos24 + dep_sin12 + dep_cos12"
+arr_four  = "arr_sin24 + arr_cos24 + arr_sin12 + arr_cos12"
+```
+
+## 3.1 Time terms
+
+We compare three ways to represent scheduled departure and arrival times. All candidates include airline, origin, destination, hub status at both airports, weekday, year and the original holiday indicator:
+
+- `periods`: four departure periods (night, morning, afternoon, evening) and a spline for arrival time
+- `piecewise`: departure time as a three-piece line with knots at 6:00 and 21:00, spline for arrival time
+- `fourier`: periodic terms (sine and cosine with periods of 24 and 12 hours) for both times
+
+```{r cv-time}
+base_rhs0 = "airline + origin + destination + origin_hub + destination_hub + weekday + year + holiday"
+
+time_terms = c(
+  periods =
+    "departure_period + splines::ns(arr_hour, df = 3)",
+
+  piecewise =
+    "dep_hour + I(pmax(dep_hour - 6, 0)) + I(pmax(dep_hour - 21, 0)) + splines::ns(arr_hour, df = 3)",
+
+  fourier =
+    paste(time_four, "+", arr_four)
+)
+
+cv_time = lapply(names(time_terms), function(m)
+  run_cv(paste0("time_", m), paste(base_rhs0, "+", time_terms[[m]])))
+names(cv_time) = names(time_terms)
+
+time_scores  = score_cv(cv_time)
+time_overall = summarise_cv(time_scores, ref = "fourier")
+show_overall(time_overall)
+show_by_month(time_scores)
+```
+Among these three specifications, Fourier terms had the lowest Brier score in each validation month and the lowest overall median prediction MAE and 95th-percentile pinball loss. The differences were small, and interval coverage was similar. We retain Fourier terms and inspect their fitted time curves below.
+
+
+We fit the Fourier probability model on the development data and inspect its time curves. Each curve averages predictions across 3,000 reference flights while varying one scheduled time and holding the other characteristics fixed. Midnight is placed in the middle of the plot.
+
+```{r midnight-curves, fig.height = 4}
+time_fits = lapply(time_terms["fourier"], function(tt)
+  glm(as.formula(paste("dep_on_time ~", base_rhs0, "+", tt)),
+      family = binomial, data = dep_dev))
+
+set.seed(628)
+ref_flights = dep_dec24[sample(nrow(dep_dec24), 3000), ]
+grid = seq(12, 36, by = 0.25)   # noon to next noon; midnight is at 24
+
+# average predicted probability when only one time variable changes
+time_curve = function(fit, which, newdata = ref_flights) {
+  sapply(grid, function(g) {
+    nd = newdata
+    if (which == "dep") {
+      nd$dep_hour = g %% 24
+      nd$scheduled_departure_time = floor(nd$dep_hour) * 100 + round((nd$dep_hour %% 1) * 60)
+    } else {
+      nd$arr_hour = g %% 24
+      nd$scheduled_arrival_time = floor(nd$arr_hour) * 100 + round((nd$arr_hour %% 1) * 60)
+    }
+    nd = nd |> mutate(
+      departure_period = cut((dep_hour * 60) %% 1440, breaks = c(0, 360, 720, 1080, 1440),
+                             right = FALSE, labels = c("Night", "Morning", "Afternoon", "Evening")),
+      dep_sin24 = sin(2 * pi * dep_hour / 24), dep_cos24 = cos(2 * pi * dep_hour / 24),
+      dep_sin12 = sin(4 * pi * dep_hour / 24), dep_cos12 = cos(4 * pi * dep_hour / 24),
+      arr_sin24 = sin(2 * pi * arr_hour / 24), arr_cos24 = cos(2 * pi * arr_hour / 24),
+      arr_sin12 = sin(4 * pi * arr_hour / 24), arr_cos12 = cos(4 * pi * arr_hour / 24))
+    mean(predict(fit, newdata = nd, type = "response"))
+  })
+}
+
+curves = bind_rows(lapply(names(time_fits), function(m) bind_rows(
+  tibble(model = m, term = "Scheduled departure", clock = grid, p = time_curve(time_fits[[m]], "dep")),
+  tibble(model = m, term = "Scheduled arrival",   clock = grid, p = time_curve(time_fits[[m]], "arr"))
+)))
+
+ggplot(curves, aes(clock, p)) +
+  geom_line() +
+  geom_vline(xintercept = 24, linetype = 2) +
+  facet_wrap(~ term) +
+  scale_x_continuous(
+    breaks = seq(12, 36, 6),
+    labels = function(x) paste0(x %% 24, ":00")
+  ) +
+  labs(
+    x = "Time (dashed line = midnight)",
+    y = "Average predicted P(on time)"
+  ) +
+  theme_minimal()
+```
+
+Fourier terms ensure smooth periodic connections across midnight. The curves help inspect the fitted time patterns. Some constructed departure–arrival time combinations may be unrealistic, so the curves should not be interpreted as the effect of rescheduling a flight. The departure curve between 02:00 and 05:00 has no direct support from the data: `r sum(dep_data$dep_hour >= 2 & dep_data$dep_hour < 5)` flights were scheduled to depart in this period. These curves come from the candidate model fitted on the training data with the original holiday indicator, not from the final model.
+
+## 3.2 Holiday coding
+
+Keeping the Fourier time terms and other predictors fixed, we compare four holiday codings using the same rolling validation folds.
+```{r cv-holiday}
+rhs_hol = function(h) {
+  paste("airline + origin + destination + origin_hub + destination_hub + weekday + year +",
+        h, "+", time_four, "+", arr_four)
+}
+
+hol_codes = c(H0_none = "holiday", H1_christmas = "holiday_xmas",
+              H2_both = "holiday_period", H3_days = "holiday_days")
+
+# H0 is the same model as `fourier` in Section 3.1
+stopifnot(identical(rhs_hol("holiday"), paste(base_rhs0, "+", time_terms[["fourier"]])))
+
+cv_hol = lapply(names(hol_codes), function(m) run_cv(paste0("hol_", m), rhs_hol(hol_codes[[m]])))
+names(cv_hol) = names(hol_codes)
+
+in_window = function(df) df$holiday %in% c("Thanksgiving", "Christmas")
+
+hol_overall = summarise_cv(score_cv(cv_hol), ref = "H1_christmas")
+hol_window  = summarise_cv(score_cv(cv_hol, keep = in_window), ref = "H1_christmas")
+```
+
+All flights:
+
+```{r cv-holiday-all}
+show_overall(hol_overall)
+```
+
+Thanksgiving and Christmas windows only (November and December folds):
+
+```{r cv-holiday-window}
+show_overall(hol_window)
+```
+
+Splitting the holiday windows slightly improved probability scores, with H3 giving the lowest Brier score overall and within the holiday windows. Differences in median prediction error and upper-quantile loss were small. H3 produced more raw quantile crossings. We therefore inspect results by holiday phase before choosing the coding.
+
+By part of the holiday (bias = predicted minus actual on-time rate):
+
+```{r cv-holiday-groups}
+hol_groups = bind_rows(lapply(names(cv_hol), function(m)
+  cv_hol[[m]] |> mutate(model = m))) |>
+  left_join(cv_outcomes, by = "row_id") |>
+  filter(holiday %in% c("Thanksgiving", "Christmas")) |>
+  group_by(group = holiday_days, model) |>
+  summarise(flights   = n(),
+            actual    = mean(dep_on_time),
+            predicted = mean(p),
+            bias      = predicted - actual,
+            coverage  = mean(departure_delay >= q05 & departure_delay <= q95),
+            above_q95 = mean(departure_delay > q95),
+            crossings = sum(q05 > q50 | q50 > q95),
+            .groups = "drop")
+
+knitr::kable(hol_groups, digits = 3)
+
+grp = function(g, m, v) hol_groups[[v]][hol_groups$group == g & hol_groups$model == m]
+```
+
+H3 brought the predicted on-time rate on Thanksgiving Day closer to the observed rate. However, on Christmas Day it increased probability overprediction, reduced interval coverage, and produced 13 raw quantile crossings. Its overall score improvement was small.
+
+Splitting Christmas into before-and-day and after phases reduced overprediction after Christmas, but increased it before Christmas and on Christmas Day. Further splitting Thanksgiving produced little overall change. We retained H2 as a compromise between predictive performance and a common before/after coding for both holidays.
+
+## 3.3 Other candidates
+
+All candidates below start from the selected model: periodic time terms and the H2 holiday coding.
+
+```{r cv-other}
+base_rhs = rhs_hol("holiday_period")
+stopifnot(identical(base_rhs, rhs_hol(hol_codes[["H2_both"]])))
+
+other_rhs = c(
+  selected     = base_rhs,
+  no_weekday   = sub("weekday + ", "", base_rhs, fixed = TRUE),
+  month        = paste(base_rhs, "+ month"),
+  distance     = paste(base_rhs, "+ distance"),
+  duration     = paste(base_rhs, "+ scheduled_duration"),
+  airline_time = paste(base_rhs, "+ airline:(", time_four, ")"),
+  airline_hub  = paste(base_rhs, "+ airline:origin_hub"),
+  airline_hol  = paste(base_rhs, "+ airline:holiday_period")
+)
+stopifnot(!any(duplicated(other_rhs)))
+
+cv_other = lapply(names(other_rhs), function(m) {
+  if (m == "selected") return(cv_hol[["H2_both"]])
+  run_cv(paste0("other_", m), other_rhs[[m]])
+})
+names(cv_other) = names(other_rhs)
+
+# every coefficient of the probability models was estimable
+sapply(cv_other, function(d) max(d$na_coef))
+
+other_scores  = score_cv(cv_other)
+other_overall = summarise_cv(other_scores, ref = "selected")
+show_overall(other_overall)
+show_by_month(other_scores)
+
+ov = function(m, v) other_overall[[v]][other_overall$model == m]
+```
+Removing weekday worsened both probability and delay prediction scores, so weekday was retained. Adding month worsened overall scores and reduced interval coverage. Adding distance or scheduled duration changed the prediction scores very little, so neither was added. Airline interactions with departure time and origin hub status produced very small changes, while the airline-by-holiday interaction worsened Brier score and upper-quantile loss. We retained the simpler baseline specification.
+
+## 3.4 Selected model
+
+```{r final-formula}
+final_rhs = base_rhs
+f_prob  = as.formula(paste("dep_on_time ~", final_rhs))
+f_delay = as.formula(paste("departure_delay ~", final_rhs))
+f_prob
+```
+
+Both models use the same predictors. This keeps the app consistent: the on-time probability and the delay minutes come from the same information about the flight.
+
+# 4. Checks of the selected model (trained before December 2024, checked on December 2024)
+
+```{r fit-dev}
+m_prob  = glm(f_prob, family = binomial, data = dep_dev)
+m_delay = rq(f_delay, tau = taus, data = dep_dev, method = "fn")
+
+val = dep_dec24 |>
+  mutate(p = predict(m_prob, newdata = dep_dec24, type = "response"))
+q_val = predict(m_delay, newdata = dep_dec24)
+val = val |> mutate(q05 = q_val[, 1], q50 = q_val[, 2], q95 = q_val[, 3])
+
+# the December fold of the cross-validation used the same training data
+chk = cv_hol[["H2_both"]] |> filter(test_month == "2024-12")
+stopifnot(
+  identical(chk$row_id, val$row_id),
+  isTRUE(all.equal(chk$p, val$p)),
+  isTRUE(all.equal(chk$q05, val$q05)),
+  isTRUE(all.equal(chk$q50, val$q50)),
+  isTRUE(all.equal(chk$q95, val$q95))
+)
+```
+We fitted both selected models on the development data and predicted December 2024 flights. We checked that these predictions matched the corresponding rolling-validation predictions.
+
+## 4.1 On-time probability
+
+```{r prob-baselines}
+y_val = as.numeric(val$dep_on_time)
+
+m_airline = glm(dep_on_time ~ airline, family = binomial, data = dep_dev)
+
+prob_compare = rbind(
+  "Training on-time rate (one value)" = eval_p(y_val, rep(mean(dep_dev$dep_on_time), nrow(val))),
+  "Airline only"                      = eval_p(y_val, predict(m_airline, val, type = "response")),
+  "Selected model"                    = eval_p(y_val, val$p)
+)
+knitr::kable(prob_compare, digits = 4)
+
+accuracy_tab = val |>
+  summarise(accuracy        = mean((p >= 0.5) == dep_on_time),
+            always_on_time  = mean(dep_on_time),
+            predicted_delay = sum(p < 0.5))
+accuracy_tab
+```
+
+
+The model improves on both baselines. Classification accuracy is not a useful summary here: about `r pct(accuracy_tab$always_on_time)` of December flights left on time, and the model predicts a probability below 50% for `r if (accuracy_tab$predicted_delay == 0) 'none' else num(accuracy_tab$predicted_delay)` of the `r num(nrow(val))` flights, so its accuracy is almost the same as always guessing "on time". The app reports the probability itself.
+
+```{r calibration, fig.width = 5, fig.height = 4.5}
+calib = val |>
+  mutate(bin = ntile(p, 10)) |>
+  group_by(bin) |>
+  summarise(flights = n(), predicted = mean(p), actual = mean(dep_on_time), .groups = "drop")
+knitr::kable(calib, digits = 3)
+
+ggplot(calib, aes(predicted, actual)) +
+  geom_abline(linetype = 2) +
+  geom_point(size = 2.5) + geom_line() +
+  coord_equal(xlim = c(0.5, 1), ylim = c(0.5, 1)) +
+  labs(x = "Predicted P(on time)", y = "Actual on-time rate") +
+  theme_minimal()
+```
+
+All ten probability groups had observed on-time rates below their average predictions. The overall predicted rate was 83.4%, compared with an observed rate of 78.9%. Observed on-time rates increased across the prediction groups, indicating some risk separation, but the probabilities were systematically too optimistic in December 2024. The largest gap occurred in the lowest-probability group.
+
+## 4.2 Delay minutes
+
+```{r delay-baselines}
+q_const = quantile(dep_dev$departure_delay, taus)
+
+delay_summary = function(d, q05, q50, q95) {
+  c(median_MAE = mean(abs(d - q50)),
+    loss05     = pinball(d, q05, 0.05),
+    loss95     = pinball(d, q95, 0.95),
+    coverage   = mean(d >= q05 & d <= q95),
+    below_q05  = mean(d < q05),
+    above_q95  = mean(d > q95),
+    width      = mean(q95 - q05),
+    crossings  = sum(q05 > q50 | q50 > q95))
+}
+
+delay_compare = rbind(
+  "Training quantiles (one value)" = delay_summary(val$departure_delay,
+                                                    q_const[1], q_const[2], q_const[3]),
+  "Selected model" = delay_summary(val$departure_delay, val$q05, val$q50, val$q95)
+)
+knitr::kable(delay_compare, digits = 3)
+```
+
+The model has a lower median error and lower quantile losses than the constant training quantiles. Coverage is close to the target of 90%, but more flights fall above the upper bound than below the lower bound, so long delays are slightly underestimated.
+
+In the app we sort the three predicted quantiles of each flight, which removes any crossing without changing correctly ordered predictions.
+
+## 4.3 Checks by group
+
+```{r group-checks}
+group_check = function(var) {
+  val |>
+    group_by(group = as.character(.data[[var]])) |>
+    summarise(flights   = n(),
+              actual    = mean(dep_on_time),
+              predicted = mean(p),
+              bias      = predicted - actual,
+              coverage  = mean(departure_delay >= q05 & departure_delay <= q95),
+              above_q95 = mean(departure_delay > q95),
+              .groups = "drop") |>
+    mutate(variable = var, .before = 1)
+}
+
+group_tab = bind_rows(lapply(c("airline", "origin", "departure_period", "holiday_period"), group_check))
+knitr::kable(group_tab, digits = 3)
+gb = function(v, g, col) group_tab[[col]][group_tab$variable == v & group_tab$group == g]
+```
+
+Prediction errors varied across groups. On-time probabilities were overpredicted most strongly for DL, several origins, and afternoon and evening departures. Errors were particularly large around Christmas: interval coverage was `r pct(gb("holiday_period", "Christmas before", "coverage"))` before and on Christmas Day and `r pct(gb("holiday_period", "Christmas after", "coverage"))` afterward, compared with `r pct(gb("holiday_period", "No", "coverage"))` on non-holiday dates. After Christmas, the predicted on-time rate was `r round(100 * gb("holiday_period", "Christmas after", "bias"), 1)` percentage points too high, and `r pct(gb("holiday_period", "Christmas after", "above_q95"))` of flights departed later than the predicted 95th percentile (target 5%). Christmas 2024 was much worse than Christmas 2023, and each holiday effect is learned from only one earlier year, so predictions for holiday periods should be read with caution.
+
+## 4.4 Agreement between the two models
+
+```{r agreement}
+val |>
+  summarise(flights = n(),
+            median_conflicts = sum((p > 0.5 & q50 >= 15) | (p < 0.5 & q50 < 15)))
+```
+
+A conflict would be a flight with P(on time) above 50% but a predicted median delay of 15 minutes or more (or the reverse). There are none.
+
+## 4.5 Independence of flights
+
+Flights on the same date share weather and congestion, so they are not independent. The usual logistic regression standard errors assume independent flights and are then too small. We therefore use cluster-robust standard errors that allow flights on the same date to be correlated (clusters = dates). This changes only the standard errors and confidence intervals, not the predictions.
+
+```{r cluster-se}
+vcov_cl_dev = vcovCL(m_prob, cluster = dep_dev$date, type = "HC0")
+
+se_compare = tibble(term       = names(coef(m_prob)),
+                    se_model   = sqrt(diag(vcov(m_prob))),
+                    se_cluster = sqrt(diag(vcov_cl_dev))) |>
+  mutate(ratio = se_cluster / se_model)
+
+se_compare |>
+  filter(!grepl("_sin|_cos", term)) |>
+  knitr::kable(digits = 3)
+```
+
+The cluster-robust standard errors were larger for most terms (median ratio `r round(median(se_compare$ratio), 2)`). The increase was largest for terms that are the same for all flights on a date, such as weekday, year and holiday period (up to `r round(max(se_compare$ratio), 1)` times larger). All confidence intervals below use the cluster-robust standard errors.
+
+## 4.6 Example prediction
+```{r example-flight}
+# minutes -> words, e.g. -1 -> "1 minute early"
+delay_words = function(m) {
+  if (m < 0)  return(paste(-m, ifelse(m == -1, "minute early", "minutes early")))
+  if (m == 0) return("exactly on time")
+  paste(m, ifelse(m == 1, "minute late", "minutes late"))
+}
+
+one_flight = dep_dec24 |> slice(1000)
+# linear predictor and its cluster-robust standard error
+tt_dev = delete.response(terms(m_prob))
+X1 = model.matrix(tt_dev, model.frame(tt_dev, one_flight, xlev = m_prob$xlevels),
+                  contrasts.arg = m_prob$contrasts)
+lp = list(fit = drop(X1 %*% coef(m_prob)),
+          se.fit = sqrt(drop(X1 %*% vcov_cl_dev %*% t(X1))))
+q_one = sort(as.numeric(predict(m_delay, newdata = one_flight)))
+
+ex = one_flight |>
+  transmute(date, airline, origin, destination, scheduled_departure_time,
+            on_time_pct  = 100 * plogis(lp$fit),
+            low_95_pct   = 100 * plogis(lp$fit - qnorm(0.975) * lp$se.fit),
+            high_95_pct  = 100 * plogis(lp$fit + qnorm(0.975) * lp$se.fit),
+            q05 = q_one[1], q50 = q_one[2], q95 = q_one[3],
+            actual_delay = departure_delay)
+knitr::kable(ex, digits = 1)
+```
+
+For the `r ex$airline` flight from `r ex$origin` to `r ex$destination` on `r paste0(format(ex$date, "%B "), lubridate::day(ex$date), format(ex$date, ", %Y"))`, the model gave a `r round(ex$on_time_pct, 1)`% chance of an on-time departure (95% cluster-robust CI `r round(ex$low_95_pct, 1)`%–`r round(ex$high_95_pct, 1)`%). The predicted median departure was `r delay_words(round(ex$q50, 1))`, with a 90% prediction interval of `r round(ex$q05, 1)` to `r round(ex$q95, 1)` minutes. The flight actually departed `r delay_words(ex$actual_delay)`. The confidence interval describes uncertainty in the estimated probability; it is much narrower than the uncertainty about a single flight's delay.
+
+
+# 5. A new year: 2025
+
+The app will predict flights after the data end, so we check how a model trained on 2023–2024 does on September–November 2025. Because 2025 was not in this training data, we use the 2024 year effect for these flights.
+
+```{r check-2025}
+fit_p_24 = glm(f_prob, family = binomial, data = cv_data)
+fit_q_24 = rq(f_delay, tau = taus, data = cv_data, method = "fn")
+
+test25 = dep_data |>
+  filter(year == "2025") |>
+  mutate(year = factor("2024", levels = levels(cv_data$year)))
+q25 = predict(fit_q_24, newdata = test25)
+
+chk25 = test25 |>
+  mutate(p = predict(fit_p_24, newdata = test25, type = "response"),
+         q05 = q25[, 1], q95 = q25[, 3]) |>
+  group_by(month) |>
+  summarise(flights   = n(),
+            actual    = mean(dep_on_time),
+            predicted = mean(p),
+            coverage  = mean(departure_delay >= q05 & departure_delay <= q95),
+            above_q95 = mean(departure_delay > q95),
+            .groups = "drop")
+knitr::kable(chk25, digits = 3)
+```
+
+Without a 2025 year effect, the model predicted an on-time rate of about `r pct(chk25$predicted[1])` in every month, while the actual rate fell from `r pct(chk25$actual[1])` in September to `r pct(chk25$actual[3])` in November, and interval coverage fell to `r pct(chk25$coverage[3])`. A new year can differ clearly from the previous one. In the final fit below, 2025 is included and the app uses the 2025 year effect for future flights.
+
+# 6. Final fit for the app
+
+```{r final-fit}
+m_prob_all  = glm(f_prob, family = binomial, data = dep_data)
+m_delay_all = rq(f_delay, tau = taus, data = dep_data, method = "fn")
+
+c(flights = nobs(m_prob_all), converged = m_prob_all$converged,
+  na_coefficients = sum(is.na(coef(m_prob_all))))
+
+# a small object for the app: no data, only what prediction needs
+tt = delete.response(terms(m_prob_all))
+attr(tt, ".Environment") = baseenv()
+
+dep_models = list(
+  terms      = tt,
+  xlevels    = m_prob_all$xlevels,
+  contrasts  = m_prob_all$contrasts,
+  coef_prob  = coef(m_prob_all),
+  vcov_prob  = vcovCL(m_prob_all, cluster = dep_data$date, type = "HC0"),
+  coef_delay = coef(m_delay_all),
+  taus       = taus,
+  data_dates = range(dep_data$date)
+)
+
+# predictions from the saved object; quantiles are sorted to remove crossings
+predict_departure = function(mod, newdata) {
+  mf  = model.frame(mod$terms, newdata, xlev = mod$xlevels)
+  X   = model.matrix(mod$terms, mf, contrasts.arg = mod$contrasts)
+  eta = unname(drop(X %*% mod$coef_prob))
+  se  = sqrt(rowSums((X %*% mod$vcov_prob) * X))
+  q   = unname(t(apply(X %*% mod$coef_delay, 1, sort)))
+  tibble(p_on_time = plogis(eta),
+         p_low     = plogis(eta - qnorm(0.975) * se),
+         p_high    = plogis(eta + qnorm(0.975) * se),
+         q05 = q[, 1], q50 = q[, 2], q95 = q[, 3])
+}
+
+# check: the saved object reproduces the fitted models
+chk_new = predict_departure(dep_models, dep_data)
+q_all   = predict(m_delay_all, newdata = dep_data)
+stopifnot(isTRUE(all.equal(chk_new$p_on_time,
+                           unname(predict(m_prob_all, dep_data, type = "response")))),
+          isTRUE(all.equal(chk_new$q50, unname(apply(q_all, 1, sort)[2, ]))))
+
+dir.create("models", showWarnings = FALSE)
+saveRDS(dep_models, file.path("models", "departure_models.rds"))
+round(file.size(file.path("models", "departure_models.rds")) / 1024, 1)   # size in KB
+```
+
+The app reads `models/departure_models.rds`, builds the same variables with `add_features()`, and calls `predict_departure()`.  To predict December 2025, the app sets `year` to 2025, the latest year in the data.
+
+# 7. Parameter estimates of the final model
+
+The table shows all estimates of the final models fitted on all flights, except the intercept and the eight periodic time terms. For the on-time model, an odds ratio above 1 means higher odds of an on-time departure than the reference level, holding the other predictors fixed; confidence intervals are cluster-robust (by date). For the delay models, each number is the change in minutes in the 5th percentile, the median or the 95th percentile of the departure delay compared with the reference level. Negative numbers mean shorter delays (or earlier departures).
+
+```{r coef-table}
+# readable labels: "airlineDL" -> "airline: DL (vs AA)"
+term_label = function(term, xlev) {
+  lab = term
+  for (v in names(xlev)) {
+    lev = substring(term, nchar(v) + 1)
+    hit = startsWith(term, v) & lev %in% xlev[[v]]
+    lab[hit] = paste0(v, ": ", lev[hit], " (vs ", xlev[[v]][1], ")")
+  }
+  lab[term == "origin_hubTRUE"]      = "origin_hub: TRUE (vs FALSE)"
+  lab[term == "destination_hubTRUE"] = "destination_hub: TRUE (vs FALSE)"
+  lab
+}
+
+b  = coef(m_prob_all)
+se = sqrt(diag(dep_models$vcov_prob))
+qc = coef(m_delay_all)
+stopifnot(identical(names(b), rownames(qc)))   # same terms in the same order
+
+coef_tab = tibble(term       = names(b),
+                  odds_ratio = exp(b),
+                  or_low     = exp(b - qnorm(0.975) * se),
+                  or_high    = exp(b + qnorm(0.975) * se),
+                  q05_min    = qc[, 1],
+                  q50_min    = qc[, 2],
+                  q95_min    = qc[, 3]) |>
+  filter(term != "(Intercept)", !grepl("_sin|_cos", term)) |>
+  mutate(term = term_label(term, m_prob_all$xlevels))
+
+knitr::kable(coef_tab, digits = 3,
+             col.names = c("Term", "Odds ratio", "95% CI low", "95% CI high",
+                           "5th pct (min)", "Median (min)", "95th pct (min)"))
+
+hub = coef_tab |> filter(term == "origin_hub: TRUE (vs FALSE)")
+```
+
+The eight periodic time terms are not shown: a single sine or cosine coefficient has no meaning on its own. Together they describe the time-of-day pattern shown in Section 3.1.
+
+Holding the other predictors fixed, departures from the airline's own hub had `r round(hub$odds_ratio, 3)` times the odds of leaving on time (95% CI `r round(hub$or_low, 3)`–`r round(hub$or_high, 3)`), and their median departure delay was `r round(hub$q50_min, 1)` minutes higher.
+
+For the delay models we report point estimates only. Their usual standard errors also assume independent flights, and a date-level bootstrap would require refitting the quantile models many times. The uncertainty about a single flight's delay is given by its prediction interval.
