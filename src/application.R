@@ -35,7 +35,8 @@ if (length(data_file) > 0 && !is.na(data_file)) {
   
   keep_rx <- paste0(
     "^(date|airline|reporting_airline|origin|dest|destination|",
-    "cancelled|taxi_out|taxi_in|departure_delay|arrival_delay|distance)$"
+    "cancelled|taxi_out|taxi_in|departure_delay|arrival_delay|distance|",
+    "scheduled_duration)$"
   )
   
   cols_to_read <- hdr[grepl(keep_rx, tolower(hdr))]
@@ -103,82 +104,18 @@ dep_models <- readRDS(dep_model_path)
 arrival_models <- readRDS(arr_model_path)
 
 # --------------------------------------------------------------------
-# XGBoost cancellation model
-#
-# This loads the saved RDS training results. It does not call xgb.cv(),
-# xgb.train(), or any other training function.
+# Load the saved holiday-aware cancellation model bundle. This only
+# deserializes the fitted model; the application never retrains it.
 # --------------------------------------------------------------------
-
-xgb_path_candidates <- c(
-  file.path(model_dir, "xgboost_cancellation_results.rds"),
-  "xgboost_cancellation_results.rds",
-  "../xgboost_cancellation_results.rds"
-)
-
-xgb_path_candidates <- xgb_path_candidates[file.exists(xgb_path_candidates)]
-
-xgb_cancel_results <- if (length(xgb_path_candidates) > 0) {
-  readRDS(xgb_path_candidates[1])
+cancellation_bundle_path <- file.path(model_dir, "cancellation_model_bundle.rds")
+cancellation_bundle <- if (file.exists(cancellation_bundle_path)) {
+  readRDS(cancellation_bundle_path)
 } else {
   NULL
 }
 
-# Get feature names from the saved results or the booster.
-xgb_feature_names <- NULL
-
-if (!is.null(xgb_cancel_results)) {
-  
-  if (!is.null(xgb_cancel_results$feature_names)) {
-    xgb_feature_names <- xgb_cancel_results$feature_names
-  }
-  
-  if (is.null(xgb_feature_names) &&
-      !is.null(xgb_cancel_results$model$feature_names)) {
-    xgb_feature_names <- xgb_cancel_results$model$feature_names
-  }
-  
-  if (is.null(xgb_feature_names) &&
-      !is.null(xgb_cancel_results$metadata$feature_names)) {
-    xgb_feature_names <- xgb_cancel_results$metadata$feature_names
-  }
-  
-  # If the booster has no feature names, use the saved feature-importance
-  # table when available.
-  if (is.null(xgb_feature_names) &&
-      !is.null(xgb_cancel_results$feature_importance) &&
-      "Feature" %in% names(xgb_cancel_results$feature_importance)) {
-    xgb_feature_names <- xgb_cancel_results$feature_importance$Feature
-  }
-}
-
-# Precompute Logistic Regression, Odds Ratios, Route Distances,
-# and Taxi Tables once at startup.
+# Precompute route summaries and taxi tables once at startup.
 if (!is.null(data)) {
-  
-  m_flight_cancel <- glm(
-    cancelled ~ airline + origin + destination,
-    data = data,
-    family = binomial(link = "logit"),
-    model = FALSE,
-    y = FALSE
-  )
-  
-  cancel_summary_text <- paste(
-    capture.output(summary(m_flight_cancel)),
-    collapse = "\n"
-  )
-  
-  OR <- exp(coef(m_flight_cancel))
-  CI <- exp(confint.default(m_flight_cancel))
-  
-  cancel_odds_df <- data.frame(
-    Variable = names(OR),
-    Odds_Ratio = round(OR, 3),
-    Lower_95_CI = round(CI[, 1], 3),
-    Upper_95_CI = round(CI[, 2], 3),
-    row.names = NULL
-  )
-  
   # Route distance lookup.
   route_stats_lookup <- data %>%
     group_by(origin, destination) %>%
@@ -345,42 +282,29 @@ if (!is.null(data)) {
   
 } else {
   
-  m_flight_cancel <- NULL
-  cancel_summary_text <- NULL
-  cancel_odds_df <- NULL
   route_stats_lookup <- NULL
   taxi_clean <- NULL
   taxi_cache <- NULL
 }
 
 # --------------------------------------------------------------------
-# Prebuild XGBoost metrics and importance plot.
+# Prebuild saved cancellation model metrics and importance plot.
 # --------------------------------------------------------------------
 
-xgb_metrics_df <- NULL
-xgb_imp_plot <- NULL
+cancellation_metrics_df <- NULL
+cancellation_imp_plot <- NULL
 
-if (!is.null(xgb_cancel_results)) {
-  
-  if (!is.null(xgb_cancel_results$performance)) {
-    xgb_metrics_df <- xgb_cancel_results$performance %>%
-      mutate(Value = round(Value, 4))
-  }
-  
-  importance_data <- xgb_cancel_results$feature_importance
-  
-  if (is.null(importance_data) &&
-      !is.null(xgb_cancel_results$model)) {
-    importance_data <- tryCatch(
-      xgb.importance(model = xgb_cancel_results$model),
-      error = function(e) NULL
-    )
-  }
+if (!is.null(cancellation_bundle)) {
+  cancellation_metrics_df <- cancellation_bundle$validation
+  importance_data <- tryCatch(
+    xgb.importance(model = cancellation_bundle$model),
+    error = function(e) NULL
+  )
   
   if (!is.null(importance_data) &&
       nrow(importance_data) > 0) {
     
-    xgb_imp_plot <- ggplot(
+    cancellation_imp_plot <- ggplot(
       head(importance_data, 12),
       aes(x = reorder(Feature, Gain), y = Gain)
     ) +
@@ -470,178 +394,9 @@ holiday_period_for <- function(date) {
   "No"
 }
 
-# --------------------------------------------------------------------
-# Build the single-flight XGBoost input matrix.
-#
-# The matrix is aligned to the saved model's feature names. Features
-# not available from the app inputs are set to zero. This keeps the
-# prediction matrix the correct width, but those features should also
-# be engineered in the same way as in training for ideal consistency.
-# --------------------------------------------------------------------
-
-build_xgb_cancel_matrix <- function(details, model_features) {
-  
-  if (is.null(model_features) || length(model_features) == 0) {
-    stop(
-      paste(
-        "The saved XGBoost model does not contain feature names.",
-        "Save feature_names = colnames(fit_X) with your training results."
-      )
-    )
-  }
-  
-  d <- as.Date(details$flight_date)
-  
-  dep_hhmm <- parse_hhmm(details$dep_time)
-  arr_hhmm <- parse_hhmm(details$arr_time)
-  
-  dep_min <- (
-    (dep_hhmm %/% 100) * 60 + (dep_hhmm %% 100)
-  ) %% 1440
-  
-  arr_min <- (
-    (arr_hhmm %/% 100) * 60 + (arr_hhmm %% 100)
-  ) %% 1440
-  
-  dep_hr <- dep_min %/% 60
-  
-  m_num <- lubridate::month(d)
-  d_num <- lubridate::day(d)
-  y_num <- lubridate::year(d)
-  
-  season_val <- dplyr::case_when(
-    m_num %in% c(12, 1, 2) ~ "Winter",
-    m_num %in% c(3, 4, 5) ~ "Spring",
-    m_num %in% c(6, 7, 8) ~ "Summer",
-    TRUE ~ "Fall"
-  )
-  
-  dep_period_val <- as.character(cut(
-    dep_hr,
-    breaks = c(-Inf, 6, 12, 18, Inf),
-    labels = c(
-      "Early Morning",
-      "Morning",
-      "Afternoon",
-      "Evening"
-    ),
-    right = FALSE
-  ))
-  
-  h_str <- holiday_period_for(d)
-  
-  hol_int <- if (h_str == "Labor Day") {
-    2L
-  } else if (h_str != "No") {
-    1L
-  } else {
-    0L
-  }
-  
-  hol_win <- as.integer(hol_int %in% c(1L, 2L))
-  
-  route_str <- paste(
-    details$origin,
-    details$destination,
-    sep = "-"
-  )
-  
-  dist_val <- 1000
-  
-  if (!is.null(route_stats_lookup)) {
-    
-    idx <- which(
-      route_stats_lookup$origin == details$origin &
-        route_stats_lookup$destination == details$destination
-    )
-    
-    if (length(idx) > 0 &&
-        !is.na(route_stats_lookup$med_distance[idx[1]])) {
-      dist_val <- route_stats_lookup$med_distance[idx[1]]
-    }
-  }
-  
-  airline_hubs <- hub_lookup[[as.character(details$airline)]]
-  
-  if (is.null(airline_hubs)) {
-    airline_hubs <- character(0)
-  }
-  
-  row_df <- tibble(
-    airline = factor(
-      details$airline,
-      levels = c("AA", "DL", "UA")
-    ),
-    season = factor(
-      season_val,
-      levels = c("Fall", "Spring", "Summer", "Winter")
-    ),
-    holiday = factor(
-      hol_int,
-      levels = c(0, 1, 2)
-    ),
-    holiday_window = factor(
-      hol_win,
-      levels = c(0, 1)
-    ),
-    departure_period = factor(
-      dep_period_val,
-      levels = c(
-        "Early Morning",
-        "Morning",
-        "Afternoon",
-        "Evening"
-      )
-    ),
-    origin_hub = factor(
-      details$origin %in% airline_hubs,
-      levels = c(FALSE, TRUE)
-    ),
-    destination_hub = factor(
-      details$destination %in% airline_hubs,
-      levels = c(FALSE, TRUE)
-    ),
-    year = as.numeric(y_num),
-    scheduled_departure_time_min = as.numeric(dep_min),
-    scheduled_arrival_time_min = as.numeric(arr_min),
-    route = as.character(route_str),
-    month = as.numeric(m_num),
-    day = as.numeric(d_num),
-    distance = as.numeric(dist_val),
-    hourly_origin_traffic = 15
-  )
-  
-  # Generate one-hot encoded columns.
-  raw_mm <- model.matrix(~ . - 1, data = row_df)
-  
-  # Align exactly to the saved model's expected columns.
-  aligned_mat <- matrix(
-    0,
-    nrow = 1,
-    ncol = length(model_features)
-  )
-  
-  colnames(aligned_mat) <- model_features
-  
-  shared_cols <- intersect(
-    colnames(raw_mm),
-    model_features
-  )
-  
-  aligned_mat[1, shared_cols] <- raw_mm[1, shared_cols]
-  
-  # Explicit route handling for routes that were grouped as Other
-  # during model training.
-  route_col <- paste0("route", route_str)
-  
-  if (route_col %in% model_features) {
-    aligned_mat[1, route_col] <- 1
-  } else if ("routeOther" %in% model_features) {
-    aligned_mat[1, "routeOther"] <- 1
-  }
-  
-  aligned_mat
-}
+# The bundle contains its own holiday calendar, feature recipe, imputation,
+# and saved matrix schema. Passing this function app inputs avoids a second,
+# drifting copy of preprocessing code in the Shiny app.
 
 make_flight_row <- function(
     airline,
@@ -1322,7 +1077,33 @@ ui <- page_fluid(
 server <- function(input, output, session) {
   
   user_flight_details <- eventReactive(input$submit, {
-    
+    dep_hhmm <- parse_hhmm(input$dep_time)
+    arr_hhmm <- parse_hhmm(input$arr_time)
+    route_row <- NULL
+    if (!is.null(data)) {
+      route_row <- data %>%
+        filter(airline == input$carrier,
+               origin == input$origin,
+               destination == input$dest) %>%
+        summarise(
+          scheduled_duration = median(scheduled_duration, na.rm = TRUE),
+          distance = median(distance, na.rm = TRUE),
+          .groups = "drop"
+        )
+    }
+    dep_min <- ((dep_hhmm %/% 100) * 60 + dep_hhmm %% 100) %% 1440
+    arr_min <- ((arr_hhmm %/% 100) * 60 + arr_hhmm %% 100) %% 1440
+    route_duration <- if (!is.null(route_row) && is.finite(route_row$scheduled_duration)) {
+      route_row$scheduled_duration
+    } else {
+      (arr_min - dep_min) %% 1440
+    }
+    route_distance <- if (!is.null(route_row) && is.finite(route_row$distance)) {
+      route_row$distance
+    } else {
+      1000
+    }
+
     data.frame(
       airline = input$carrier,
       origin = input$origin,
@@ -1334,6 +1115,12 @@ server <- function(input, output, session) {
       },
       dep_time = input$dep_time,
       arr_time = input$arr_time,
+      scheduled_departure_time = dep_hhmm,
+      scheduled_arrival_time = arr_hhmm,
+      scheduled_duration = route_duration,
+      distance = route_distance,
+      origin_hub = input$origin %in% hub_lookup[[input$carrier]],
+      destination_hub = input$dest %in% hub_lookup[[input$carrier]],
       analysis_type = input$analysis_type,
       stringsAsFactors = FALSE
     )
@@ -1343,42 +1130,7 @@ server <- function(input, output, session) {
   # 01. Cancellation prediction
   # ------------------------------------------------------------------
   
-  output$prediction_result <- renderText({
-    
-    req(user_flight_details())
-    
-    validate(
-      need(
-        !is.null(m_flight_cancel),
-        "Cancellation data (data.csv) not found."
-      )
-    )
-    
-    details <- user_flight_details()
-    
-    if (details$origin == details$destination) {
-      return(
-        "Warning: Please input different Origin and Destination Airports."
-      )
-    }
-    
-    prob <- predict(
-      m_flight_cancel,
-      newdata = details,
-      type = "response"
-    )
-    
-    sprintf(
-      "Logistic Regression Probability: %.1f%%",
-      prob * 100
-    )
-  })
-  
-  # ------------------------------------------------------------------
-  # XGBoost single-flight prediction using the saved model
-  # ------------------------------------------------------------------
-  
-  output$xgb_prediction_ui <- renderUI({
+  output$cancellation_prediction_ui <- renderUI({
     
     req(user_flight_details())
     
@@ -1386,29 +1138,12 @@ server <- function(input, output, session) {
     
     validate(
       need(
-        !is.null(xgb_cancel_results),
-        paste(
-          "XGBoost model file not found.",
-          "Expected xgboost_cancellation_results.rds in models/."
-        )
+        !is.null(cancellation_bundle),
+        "Saved holiday-aware cancellation model not found in models/."
       ),
-      
       need(
-        !is.null(xgb_cancel_results$model),
-        "The saved XGBoost results do not contain a model."
-      ),
-      
-      need(
-        !is.null(xgb_cancel_results$threshold),
-        "The saved XGBoost results do not contain a classification threshold."
-      ),
-      
-      need(
-        !is.null(xgb_feature_names),
-        paste(
-          "Feature names are missing.",
-          "Please save colnames(fit_X) with your training results."
-        )
+        is.function(cancellation_bundle$predict),
+        "The saved cancellation bundle is missing its prediction function."
       ),
       
       need(
@@ -1432,22 +1167,15 @@ server <- function(input, output, session) {
       )
     )
     
-    mod <- xgb_cancel_results$model
-    thresh <- as.numeric(xgb_cancel_results$threshold)
-    
-    X_new <- build_xgb_cancel_matrix(
-      details,
-      xgb_feature_names
+    model_input <- details %>% transmute(
+      date = as.Date(flight_date), airline, origin, destination,
+      scheduled_departure_time, scheduled_arrival_time,
+      scheduled_duration, distance, origin_hub, destination_hub
     )
-    
-    prob <- as.numeric(
-      predict(
-        mod,
-        xgb.DMatrix(X_new)
-      )
-    )
-    
-    is_high_risk <- prob >= thresh
+    prediction <- cancellation_bundle$predict(model_input)
+    prob <- prediction$cancellation_probability[[1]]
+    thresh <- cancellation_bundle$threshold
+    is_high_risk <- prediction$cancellation_flag[[1]] == 1L
     
     badge_style <- if (is_high_risk) {
       
@@ -1474,7 +1202,7 @@ server <- function(input, output, session) {
       
       h4(
         sprintf(
-          "XGBoost Cancellation Score: %.2f%%",
+          "Cancellation Risk: %.2f%%",
           prob * 100
         ),
         style = "margin-bottom: 8px;"
@@ -1483,9 +1211,9 @@ server <- function(input, output, session) {
       p(
         span(
           if (is_high_risk) {
-            "Elevated Risk (Above Optimal F1 Threshold)"
+            "Elevated Risk (Above selected threshold)"
           } else {
-            "Normal Risk (Below Optimal F1 Threshold)"
+            "Below selected threshold"
           },
           style = badge_style
         )
@@ -1493,7 +1221,7 @@ server <- function(input, output, session) {
       
       p(
         sprintf(
-          "Calibration F1 Threshold: %.3f",
+          "Calibration F1 threshold: %.3f",
           thresh
         ),
         style = paste(
@@ -1505,52 +1233,25 @@ server <- function(input, output, session) {
     )
   })
   
-  output$xgb_metrics_table <- renderTable({
+  output$cancellation_metrics_table <- renderTable({
     
     validate(
       need(
-        !is.null(xgb_metrics_df),
-        "XGBoost validation metrics were not found in the saved results."
+        !is.null(cancellation_metrics_df),
+        "Validation metrics are missing from the saved cancellation bundle."
       )
     )
-    
-    xgb_metrics_df
+    cancellation_metrics_df
   })
-  
-  output$xgb_importance_plot <- renderPlot({
+  output$cancellation_importance_plot <- renderPlot({
     
     validate(
       need(
-        !is.null(xgb_imp_plot),
-        "XGBoost feature importance was not found in the saved results."
+        !is.null(cancellation_imp_plot),
+        "Feature importance is missing from the saved cancellation model."
       )
     )
-    
-    xgb_imp_plot
-  })
-  
-  output$model_summary <- renderText({
-    
-    validate(
-      need(
-        !is.null(cancel_summary_text),
-        "Model not loaded."
-      )
-    )
-    
-    cancel_summary_text
-  })
-  
-  output$odds_table <- renderTable({
-    
-    validate(
-      need(
-        !is.null(cancel_odds_df),
-        "Model not loaded."
-      )
-    )
-    
-    cancel_odds_df
+    cancellation_imp_plot
   })
   
   
@@ -1909,33 +1610,20 @@ server <- function(input, output, session) {
       cancellation = tagList(
         
         layout_columns(
-          
           card(
             card_header(
-              "01A | Logistic Regression Cancellation Prediction"
+              "01 | Holiday-Aware Cancellation Prediction"
             ),
             
             card_body(
-              h4(textOutput("prediction_result")),
-              
+              uiOutput("cancellation_prediction_ui"),
               p(
-                "Baseline parametric model using airline, origin, and destination.",
+                "Uses the saved holiday-aware XGBoost model and its calibration threshold.",
                 style = "color: #64748b; font-size: 13px;"
               )
             )
           ),
-          
-          card(
-            card_header(
-              "01B | XGBoost Cancellation Prediction (Boosted Trees)"
-            ),
-            
-            card_body(
-              uiOutput("xgb_prediction_ui")
-            )
-          ),
-          
-          col_widths = c(6, 6)
+          col_widths = 12
         ),
         
         br(),
@@ -1943,48 +1631,28 @@ server <- function(input, output, session) {
         layout_columns(
           
           card(
-            card_header("XGBoost Top Predictors"),
+            card_header("Top Cancellation Predictors"),
             
             card_body(
               plotOutput(
-                "xgb_importance_plot",
+                "cancellation_importance_plot",
                 height = "280px"
               )
             )
           ),
           
           card(
-            card_header("XGBoost Validation Metrics"),
+            card_header("Forward Validation Metrics"),
             
             card_body(
-              tableOutput("xgb_metrics_table")
+              tableOutput("cancellation_metrics_table")
             )
           ),
           
           col_widths = c(7, 5)
         ),
         
-        br(),
-        
-        card(
-          card_header("Logistic Regression Model Summary"),
-          
-          card_body(
-            verbatimTextOutput("model_summary")
-          )
-        ),
-        
-        br(),
-        
-        card(
-          card_header(
-            "Logistic Regression Odds Ratios and 95% Confidence Intervals"
-          ),
-          
-          card_body(
-            tableOutput("odds_table")
-          )
-        )
+        br()
       ),
       
       # ..............................................................
