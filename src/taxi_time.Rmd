@@ -1,0 +1,777 @@
+---
+title: "taxi_time"
+output: html_document
+---
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(caret)
+library(xgboost)
+library(Matrix)
+library(pROC)
+library(PRROC)
+library(knitr)
+```
+
+# 1. Introduction
+
+Taxi time is an important component of airline operations and can
+contribute to overall flight delays.
+
+This analysis investigates the relationship between taxi-out and
+taxi-in durations and flight delays.
+
+The primary objectives are:
+
+1. Examine the distributions of taxi-out and taxi-in times.
+2. Investigate the relationship between taxi-out time and departure delays.
+3. Investigate the relationship between taxi-in time and arrival delays.
+4. Evaluate the association between both taxi durations and flight delays
+   using multiple linear regression.
+5. Prepare predictive models for taxi-out and taxi-in durations using
+   XGBoost.
+
+# 2. Data Preparation
+
+## 2.1 Loading the Data
+
+```{r load-data}
+DATA_PATH <- "/Users/sorenbasnet/Documents/Github/stat628_module3/data/data.csv"
+
+data <- read_csv(DATA_PATH, show_col_types = FALSE)
+
+names(data) <- tolower(names(data))
+
+if ("reporting_airline" %in% names(data) &&
+    !"airline" %in% names(data)) {
+  data <- data %>% rename(airline = reporting_airline)
+}
+
+if ("dest" %in% names(data) &&
+    !"destination" %in% names(data)) {
+  data <- data %>% rename(destination = dest)
+}
+
+stopifnot(
+  all(c(
+    "date", "airline", "origin",
+    "destination", "cancelled"
+  ) %in% names(data))
+)
+
+data <- data %>%
+  mutate(
+    date = as.Date(date),
+    cancelled = as.integer(as.character(cancelled))
+  )
+```
+
+## 2.2 Filtering Airlines and Airports
+
+The analysis focuses on American Airlines, Delta Air Lines, and
+United Airlines across ten major airports.
+
+```{r filter-data}
+list_of_airports <- c(
+  "ATL", "DFW", "ORD", "DEN", "LAX",
+  "JFK", "MCO", "LAS", "MIA", "SFO"
+)
+
+data <- data %>%
+  filter(
+    airline %in% c("AA", "DL", "UA"),
+    origin %in% list_of_airports,
+    destination %in% list_of_airports
+  )
+```
+
+## 2.3 Feature Engineering
+
+Scheduled departure and arrival times are converted from HHMM
+format into minutes after midnight.
+
+```{r time-features}
+hhmm_to_minutes <- function(x) {
+  x <- suppressWarnings(as.numeric(as.character(x)))
+
+  hours <- x %/% 100
+  minutes <- x %% 100
+
+  ifelse(
+    is.na(x),
+    NA_real_,
+    hours * 60 + minutes
+  )
+}
+
+if ("scheduled_departure_time" %in% names(data)) {
+  data <- data %>%
+    mutate(
+      scheduled_departure_time_min =
+        hhmm_to_minutes(scheduled_departure_time)
+    )
+}
+
+if ("scheduled_arrival_time" %in% names(data)) {
+  data <- data %>%
+    mutate(
+      scheduled_arrival_time_min =
+        hhmm_to_minutes(scheduled_arrival_time)
+    )
+}
+```
+
+Calendar features are extracted from the flight date.
+
+```{r calendar-features}
+data <- data %>%
+  mutate(
+    year = year(date),
+    month = month(date),
+    day = day(date),
+    weekday = factor(
+      wday(date, week_start = 1),
+      levels = 1:7,
+      labels = c(
+        "Monday", "Tuesday", "Wednesday",
+        "Thursday", "Friday", "Saturday", "Sunday"
+      )
+    )
+  )
+
+if (!"season" %in% names(data)) {
+  data <- data %>%
+    mutate(
+      season = case_when(
+        month %in% c(12, 1, 2) ~ "Winter",
+        month %in% c(3, 4, 5) ~ "Spring",
+        month %in% c(6, 7, 8) ~ "Summer",
+        TRUE ~ "Fall"
+      )
+    )
+}
+
+if (!"departure_period" %in% names(data) &&
+    "scheduled_departure_time_min" %in% names(data)) {
+
+  data <- data %>%
+    mutate(
+      dep_hour = scheduled_departure_time_min %/% 60,
+      departure_period = cut(
+        dep_hour,
+        breaks = c(-Inf, 6, 12, 18, Inf),
+        labels = c(
+          "Early Morning", "Morning",
+          "Afternoon", "Evening"
+        ),
+        right = FALSE
+      )
+    )
+}
+
+data <- data %>%
+  mutate(
+    route = paste(origin, destination, sep = "-")
+  )
+```
+
+## 2.4 Completed Flights
+
+Cancelled flights are excluded because taxi-out and taxi-in durations
+are not observed for flights that never operated.
+
+```{r completed-flights}
+taxi_data <- data %>%
+  filter(cancelled == 0) %>%
+  arrange(date)
+
+cat("Total filtered flights:", nrow(data), "\n")
+cat("Completed flights:", nrow(taxi_data), "\n")
+cat(
+  "Date range:",
+  min(taxi_data$date, na.rm = TRUE),
+  "to",
+  max(taxi_data$date, na.rm = TRUE)
+)
+```
+
+# 3. Exploratory Data Analysis
+
+## 3.1 Taxi-Time Distributions
+
+## 3.1 Taxi-Time Distributions
+
+We first examine the distributions of taxi-out and taxi-in durations.
+
+```{r taxi-distributions}
+taxi_long <- taxi_data %>%
+  select(taxi_out, taxi_in) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "taxi_type",
+    values_to = "taxi_time"
+  ) %>%
+  filter(
+    !is.na(taxi_time),
+    is.finite(taxi_time),
+    taxi_time >= 0
+  )
+
+ggplot(taxi_long, aes(x = taxi_time)) +
+  geom_histogram(
+    bins = 60,
+    fill = "#2463A6",
+    color = "white"
+  ) +
+  facet_wrap(
+    ~ taxi_type,
+    scales = "free",
+    labeller = as_labeller(c(
+      taxi_in = "Taxi In Time (minutes)",
+      taxi_out = "Taxi Out Time (minutes)"
+    ))
+  ) +
+  labs(
+    title = "Distribution of Taxi Times",
+    x = "Taxi Time (minutes)",
+    y = "Number of Flights"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+
+
+
+## 3.2 Log-Transformed Distributions
+
+Log transformations allow us to examine the distributions while
+reducing the influence of extreme observations.
+
+Zero-valued observations are excluded from the log transformation.
+
+```{r log-distributions}
+taxi_log <- taxi_long %>%
+  filter(taxi_time > 0) %>%
+  mutate(log_taxi_time = log(taxi_time))
+
+ggplot(taxi_log, aes(x = log_taxi_time)) +
+  geom_histogram(
+    bins = 60,
+    fill = "#2463A6",
+    color = "white"
+  ) +
+  facet_wrap(
+    ~ taxi_type,
+    scales = "free",
+    labeller = as_labeller(c(
+      taxi_in = "Log Taxi In Time (log minutes)",
+      taxi_out = "Log Taxi Out Time (log minutes)"
+    ))
+  ) +
+  labs(
+    title = "Log-Transformed Taxi-Time Distributions",
+    x = "Log(Taxi Time)",
+    y = "Number of Flights"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## 3.3 Summary Statistics
+
+```{r taxi-summary}
+taxi_summary <- taxi_data %>%
+  summarise(
+    taxi_out_mean = mean(taxi_out, na.rm = TRUE),
+    taxi_out_median = median(taxi_out, na.rm = TRUE),
+    taxi_out_sd = sd(taxi_out, na.rm = TRUE),
+
+    taxi_in_mean = mean(taxi_in, na.rm = TRUE),
+    taxi_in_median = median(taxi_in, na.rm = TRUE),
+    taxi_in_sd = sd(taxi_in, na.rm = TRUE)
+  )
+
+kable(
+  round(taxi_summary, 2),
+  caption = "Summary Statistics for Taxi Times"
+)
+```
+
+```{r}
+ggplot(taxi_long, aes(x = taxi_type, y = taxi_time, fill = taxi_type)) +
+  geom_boxplot(
+    width = 0.4,
+    alpha = 0.85,
+    outlier.alpha = 0.2,
+    show.legend = FALSE
+  ) +
+  stat_summary(
+    fun = mean,
+    geom = "point",
+    shape = 18,
+    size = 3.5,
+    color = "#D95F02"
+  ) +
+  scale_x_discrete(
+    labels = c(
+      taxi_in = "Taxi In Time (minutes)",
+      taxi_out = "Taxi Out Time (minutes)"
+    )
+  ) +
+  scale_fill_manual(values = c(taxi_in = "#2463A6", taxi_out = "#4A90E2")) +
+  labs(
+    title = "Comparison of Taxi-In and Taxi-Out Times",
+    subtitle = "Boxes show median and interquartile range; orange diamonds indicate mean",
+    x = NULL,
+    y = "Time (minutes)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+# 4. Taxi-Out Time and Departure Delays
+
+Taxi-out time measures the duration between an aircraft leaving
+the gate and taking off.
+
+We examine whether longer taxi-out durations are associated with
+greater departure delays.
+
+## 4.1 Grouping Taxi-Out Durations
+
+```{r taxi-out-groups}
+taxi_data <- taxi_data %>%
+  mutate(
+    taxi_out_group = cut(
+      taxi_out,
+      breaks = c(-Inf, 5, 10, 15, 20, 30, 45, 60, Inf),
+      labels = c(
+        "0-5", "5-10", "10-15", "15-20",
+        "20-30", "30-45", "45-60", "60+"
+      ),
+      right = FALSE,
+      ordered_result = TRUE
+    ),
+    departure_delayed = case_when(
+      is.na(departure_delay) ~ NA_integer_,
+      departure_delay > 15 ~ 1L,
+      TRUE ~ 0L
+    )
+  )
+```
+
+## 4.2 Departure Delay Summary
+
+```{r taxi-out-summary}
+taxi_out_summary <- taxi_data %>%
+  filter(
+    !is.na(taxi_out_group),
+    !is.na(departure_delay)
+  ) %>%
+  group_by(taxi_out_group) %>%
+  summarise(
+    flights = n(),
+    mean_taxi_out = mean(taxi_out, na.rm = TRUE),
+    mean_departure_delay = mean(departure_delay, na.rm = TRUE),
+    median_departure_delay = median(departure_delay, na.rm = TRUE),
+    departure_delay_rate =
+      mean(departure_delayed, na.rm = TRUE) * 100,
+    .groups = "drop"
+  )
+
+kable(
+  taxi_out_summary %>%
+    mutate(
+      across(where(is.numeric), ~ round(.x, 2))
+    ),
+  caption = "Departure Delay Summary by Taxi-Out Duration"
+)
+```
+
+## 4.3 Average Departure Delay
+
+```{r taxi-out-mean-delay}
+ggplot(
+  taxi_out_summary,
+  aes(x = taxi_out_group, y = mean_departure_delay)
+) +
+  geom_col(fill = "#2463A6", width = 0.7) +
+  geom_text(
+    aes(label = round(mean_departure_delay, 1)),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  labs(
+    title = "Average Departure Delay by Taxi-Out Time",
+    x = "Taxi-Out Time (minutes)",
+    y = "Average Departure Delay (minutes)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+```
+
+## 4.4 Departure Delay Rate
+
+A flight is classified as delayed when its departure delay exceeds
+15 minutes.
+
+```{r taxi-out-delay-rate}
+ggplot(
+  taxi_out_summary,
+  aes(x = taxi_out_group, y = departure_delay_rate)
+) +
+  geom_col(fill = "#D97706", width = 0.7) +
+  geom_text(
+    aes(label = paste0(round(departure_delay_rate, 1), "%")),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  labs(
+    title = "Departure Delay Rate by Taxi-Out Time",
+    x = "Taxi-Out Time (minutes)",
+    y = "Departure Delay Rate (%)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+```
+
+**Relationship Between Taxi-Out and Departure Delay:** Excluding the anomalous $0\text{--}5$ minute bin---which contains only $9$ flights (likely representing data-entry edge cases or specialized short-field operations with a $44.4\%$ delay rate)---a clear, monotonic positive relationship emerges between `taxi_out` duration and `departure_delay`. For flights with normal `taxi_out` durations between $5$ and $20$ minutes (representing over $62\%$ of the dataset), the departure delay rate remains stable at roughly $14.8\%$ to $15.9\%$, and the median departure delay is $-2$ minutes (meaning typical flights push back slightly ahead of schedule). However, once `taxi_out` exceeds $30$ minutes, both average delay and delay frequency accelerate sharply: flights in the $30\text{--}45$, $45\text{--}60$, and $60+$ minute brackets experience mean departure delays of $13.75$, $17.13$, and $23.59$ minutes, respectively, with the delay rate more than doubling to $31.87\%$ in the $60+$ minute group. Operationally, this suggests that airport surface congestion and severe weather events simultaneously force flights to hold at the gate (inflating `departure_delay`) and wait in long departure queues after pushback (inflating `taxi_out` time).
+
+
+
+# 5. Taxi-In Time and Arrival Delays
+
+Taxi-in time measures the duration between an aircraft landing
+and reaching its destination gate.
+
+We investigate whether longer taxi-in durations are associated
+with increased arrival delays.
+
+## 5.1 Grouping Taxi-In Durations
+
+```{r taxi-in-groups}
+taxi_data <- taxi_data %>%
+  mutate(
+    taxi_in_group = cut(
+      taxi_in,
+      breaks = c(-Inf, 5, 10, 15, 20, 30, 45, 60, Inf),
+      labels = c(
+        "0-5", "5-10", "10-15", "15-20",
+        "20-30", "30-45", "45-60", "60+"
+      ),
+      right = FALSE,
+      ordered_result = TRUE
+    ),
+    arrival_delayed = case_when(
+      is.na(arrival_delay) ~ NA_integer_,
+      arrival_delay > 15 ~ 1L,
+      TRUE ~ 0L
+    )
+  )
+```
+
+## 5.2 Arrival Delay Summary by Taxi-In
+
+```{r taxi-in-summary}
+taxi_in_summary <- taxi_data %>%
+  filter(
+    !is.na(taxi_in_group),
+    !is.na(arrival_delay)
+  ) %>%
+  group_by(taxi_in_group) %>%
+  summarise(
+    flights = n(),
+    mean_taxi_in = mean(taxi_in, na.rm = TRUE),
+    mean_arrival_delay = mean(arrival_delay, na.rm = TRUE),
+    median_arrival_delay = median(arrival_delay, na.rm = TRUE),
+    arrival_delay_rate =
+      mean(arrival_delayed, na.rm = TRUE) * 100,
+    .groups = "drop"
+  )
+
+kable(
+  taxi_in_summary %>%
+    mutate(across(where(is.numeric), ~ round(.x, 2))),
+  caption = "Arrival Delay Summary by Taxi-In Duration"
+)
+```
+
+## 5.3 Average Arrival Delay
+
+```{r taxi-in-mean-delay}
+ggplot(
+  taxi_in_summary,
+  aes(x = taxi_in_group, y = mean_arrival_delay)
+) +
+  geom_col(fill = "#2463A6", width = 0.7) +
+  geom_text(
+    aes(label = round(mean_arrival_delay, 1)),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  labs(
+    title = "Average Arrival Delay by Taxi-In Time",
+    x = "Taxi-In Time (minutes)",
+    y = "Average Arrival Delay (minutes)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+```
+
+## 5.4 Arrival Delay Rate
+
+```{r taxi-in-delay-rate}
+ggplot(
+  taxi_in_summary,
+  aes(x = taxi_in_group, y = arrival_delay_rate)
+) +
+  geom_col(fill = "#D97706", width = 0.7) +
+  geom_text(
+    aes(label = paste0(round(arrival_delay_rate, 1), "%")),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  labs(
+    title = "Arrival Delay Rate by Taxi-In Time",
+    x = "Taxi-In Time (minutes)",
+    y = "Arrival Delay Rate (%)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+```
+
+
+**Asymmetric Impact of Taxi-In on Arrival Delay:** Compared to `taxi_out`, prolonged `taxi_in` times exhibit a much steeper, near-one-to-one escalation in arrival delays. Across the two largest categories ($5\text{--}10$ and $10\text{--}15$ minutes, accounting for $\approx 77\%$ of completed flights), airlines absorb normal ground transit easily: mean arrival delays are $-0.24$ and $2.88$ minutes, with median arrival delays of $-10$ and $-7$ minutes. Once `taxi_in` surpasses $30$ minutes, however, schedule buffers are completely exhausted. Flights with $30\text{--}45$ minutes of `taxi_in` average $21.96$ minutes of arrival delay ($38.2\%$ delayed), rising to $39.13$ minutes ($76.45\%$ delayed) for $45\text{--}60$ minutes, and peaking at $78.65$ minutes---with $96.0\%$ of flights officially delayed---when `taxi_in` exceeds $60$ minutes. Because `arrival_delay` is measured at gate-in ("wheels-in"), excessive `taxi_in` directly translates minute-for-minute into late arrivals, typically driven by destination gate unavailability or ramp gridlock.
+
+
+# 6. Multiple Linear Regression
+
+We use multiple linear regression to examine the association
+between taxi-out and taxi-in durations and flight delays.
+
+## 6.1 Departure Delay Model
+
+The first model examines departure delay as a function of
+taxi-out and taxi-in durations.
+
+\[
+DepartureDelay_i =
+\beta_0 + \beta_1 TaxiOut_i +
+\beta_2 TaxiIn_i + \epsilon_i
+\]
+
+```{r departure-regression}
+taxi_departure_data <- taxi_data %>%
+  select(
+    departure_delay,
+    taxi_out,
+    taxi_in
+  ) %>%
+  drop_na() %>%
+  filter(
+    is.finite(departure_delay),
+    is.finite(taxi_out),
+    is.finite(taxi_in)
+  )
+
+m_taxi_departure <- lm(
+  departure_delay ~ taxi_out + taxi_in,
+  data = taxi_departure_data
+)
+
+summary(m_taxi_departure)
+```
+
+```{r}
+library(broom)
+
+# 1. Coefficient Table
+m_taxi_departure %>%
+  tidy(conf.int = TRUE) %>%
+  mutate(
+    term = recode(
+      term,
+      "(Intercept)" = "Intercept",
+      "taxi_out" = "Taxi-Out Time (min)",
+      "taxi_in" = "Taxi-In Time (min)"
+    ),
+    p.value = ifelse(p.value < 0.001, "< 0.001", sprintf("%.3f", p.value))
+  ) %>%
+  select(
+    Term = term,
+    Estimate = estimate,
+    `Std. Error` = std.error,
+    `95% CI Low` = conf.low,
+    `95% CI High` = conf.high,
+    `t-statistic` = statistic,
+    `p-value` = p.value
+  ) %>%
+  kable(
+    digits = 3,
+    align = "lrrrrrr",
+    caption = "Multiple Linear Regression: Departure Delay ~ Taxi-Out + Taxi-In"
+  )
+
+# 2. Model Fit Summary Table
+m_taxi_departure %>%
+  glance() %>%
+  transmute(
+    `Observations (n)` = format(nobs, big.mark = ","),
+    `R-squared` = sprintf("%.4f", r.squared),
+    `Adj. R-squared` = sprintf("%.4f", adj.r.squared),
+    `Residual Std. Error` = round(sigma, 2),
+    `F-statistic` = round(statistic, 1),
+    `Model p-value` = "< 0.001"
+  ) %>%
+  kable(
+    align = "rrrrrr",
+    caption = "Model Fit Statistics (Departure Delay Model)"
+  )
+```
+
+
+**Departure Delay Model (`m_taxi_departure`):** As expected chronologically, `taxi_in` at the destination has no statistically significant association with origin `departure_delay` ($\hat{\beta}_2 = 0.011$, $p = 0.386$). Conversely, `taxi_out` shows a highly significant positive association ($\hat{\beta}_1 = 0.242$, $t = 25.21$, $p < 2 \times 10^{-16}$), indicating that each additional minute of taxi-out is associated with roughly $0.24$ minutes of additional departure delay. However, the $R^2$ is very small ($0.0022$), confirming that ground taxi duration accounts for less than $1\%$ of the total variance in pushback delays, which are primarily governed by upstream aircraft rotation, maintenance, and crew readiness.
+
+
+## 6.2 Arrival Delay Model
+
+The second model examines arrival delay as a function of
+taxi-out and taxi-in durations.
+
+\[
+ArrivalDelay_i =
+\beta_0 + \beta_1 TaxiOut_i +
+\beta_2 TaxiIn_i + \epsilon_i
+\]
+
+```{r arrival-regression}
+taxi_arrival_data <- taxi_data %>%
+  select(
+    arrival_delay,
+    taxi_out,
+    taxi_in
+  ) %>%
+  drop_na() %>%
+  filter(
+    is.finite(arrival_delay),
+    is.finite(taxi_out),
+    is.finite(taxi_in)
+  )
+
+m_taxi_arrival <- lm(
+  arrival_delay ~ taxi_out + taxi_in,
+  data = taxi_arrival_data
+)
+
+summary(m_taxi_arrival)
+```
+```{r}
+library(broom)
+
+# 1. Coefficient Table
+m_taxi_arrival %>%
+  tidy(conf.int = TRUE) %>%
+  mutate(
+    term = recode(
+      term,
+      "(Intercept)" = "Intercept",
+      "taxi_out" = "Taxi-Out Time (min)",
+      "taxi_in" = "Taxi-In Time (min)"
+    ),
+    p.value = ifelse(p.value < 0.001, "< 0.001", sprintf("%.3f", p.value))
+  ) %>%
+  select(
+    Term = term,
+    Estimate = estimate,
+    `Std. Error` = std.error,
+    `95% CI Low` = conf.low,
+    `95% CI High` = conf.high,
+    `t-statistic` = statistic,
+    `p-value` = p.value
+  ) %>%
+  kable(
+    digits = 3,
+    align = "lrrrrrr",
+    caption = "Multiple Linear Regression: Arrival Delay ~ Taxi-Out + Taxi-In"
+  )
+
+# 2. Model Fit Summary Table
+m_taxi_arrival %>%
+  glance() %>%
+  transmute(
+    `Observations (n)` = format(nobs, big.mark = ","),
+    `R-squared` = sprintf("%.4f", r.squared),
+    `Adj. R-squared` = sprintf("%.4f", adj.r.squared),
+    `Residual Std. Error` = round(sigma, 2),
+    `F-statistic` = round(statistic, 1),
+    `Model p-value` = "< 0.001"
+  ) %>%
+  kable(
+    align = "rrrrrr",
+    caption = "Model Fit Statistics (Arrival Delay Model)"
+  )
+  
+```
+
+
+**Arrival Delay Model (`m_taxi_arrival`):** Both taxi metrics are highly significant predictors of `arrival_delay` ($F = 8687$, $p < 2.2 \times 10^{-16}$), explaining $5.73\%$ of total arrival delay variance ($R^2 = 0.0573$). Each extra minute of `taxi_out` is associated with $1.13$ minutes of additional arrival delay ($\hat{\beta}_1 = 1.13$, $p < 2 \times 10^{-16}$)—capturing both the direct ground delay and the correlated departure/airspace congestion—while each extra minute of `taxi_in` adds $0.86$ minutes of arrival delay ($\hat{\beta}_2 = 0.86$, $p < 2 \times 10^{-16}$), closely tracking the physical reality that gate-to-gate block time expands directly with destination ramp delays.
+
+
+# 7. Predictive Modeling: Taxi-Time Prediction
+
+In addition to examining the relationship between taxi times
+and flight delays, we investigate whether taxi durations can
+be predicted using flight characteristics.
+
+We use XGBoost regression for this task.
+
+## 7.1 Predictor Selection
+
+```{r taxi-features}
+taxi_features <- c(
+  "airline",
+  "origin",
+  "destination",
+  "season",
+  "holiday",
+  "holiday_window",
+  "departure_period",
+  "year",
+  "month",
+  "weekday",
+  "origin_hub",
+  "destination_hub",
+  "scheduled_departure_time_min",
+  "distance"
+)
+
+taxi_features <- intersect(
+  taxi_features,
+  names(taxi_data)
+)
+
+stopifnot(length(taxi_features) > 0)
+
+taxi_features
+```
+
+
+# 8. Conclusion
+
+This analysis examines the relationship between taxi-out and
+taxi-in durations and flight delays.
+
+The descriptive summaries and visualizations provide an initial
+understanding of how taxi durations vary across flights and how
+they relate to departure and arrival delays.
+
+Multiple linear regression provides a baseline assessment of
+these associations, while XGBoost provides a flexible predictive
+approach for estimating taxi durations from flight characteristics.
+
+The results should be interpreted as observational associations
+rather than causal effects. In particular, taxi times are related
+to overall flight elapsed time, and operational factors such as
+airport congestion, weather, and scheduling may influence both
+taxi durations and delays.
