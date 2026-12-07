@@ -1,0 +1,1204 @@
+---
+title: "taxi_time"
+output: html_document
+---
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(knitr)
+library(scales)
+library(broom)
+library(sandwich)   # cluster-robust standard errors
+library(lmtest)
+library(quantreg)   # quantile regression
+```
+
+# 1. Introduction
+
+Taxi time is an important component of airline operations and can
+contribute to overall flight delays.
+
+This analysis investigates the relationship between taxi-out and
+taxi-in durations and flight delays.
+
+The primary objectives are:
+
+1. Examine the distributions of taxi-out and taxi-in times.
+2. Investigate the relationship between taxi-out,taxi-in time and departure delays.
+3. Investigate the relationship between taxi-out, taxi-in time and arrival delays.
+4. Evaluate the association between both taxi durations and arrival delay
+   using multiple linear regression.
+5. Predict the taxi-out and taxi-in times of a given flight, with a range,
+   using quantile regression. The app uses these predictions to tell a
+   passenger whether taxiing is likely to be a big factor for their flight.
+
+A flight is counted as delayed when its delay is at least 15 minutes, the same definition as in our delay models.
+
+# 2. Data Preparation
+
+## 2.1 Loading the Data
+
+```{r load-data}
+# relative path: run from the project folder (or its code subfolder)
+DATA_PATH <- c("data/data.csv", "../data/data.csv")
+DATA_PATH <- DATA_PATH[file.exists(DATA_PATH)][1]
+
+data <- read_csv(DATA_PATH, show_col_types = FALSE)
+
+names(data) <- tolower(names(data))
+
+if ("reporting_airline" %in% names(data) &&
+    !"airline" %in% names(data)) {
+  data <- data %>% rename(airline = reporting_airline)
+}
+
+if ("dest" %in% names(data) &&
+    !"destination" %in% names(data)) {
+  data <- data %>% rename(destination = dest)
+}
+
+stopifnot(
+  all(c(
+    "date", "airline", "origin",
+    "destination", "cancelled"
+  ) %in% names(data))
+)
+
+data <- data %>%
+  mutate(
+    date = as.Date(date),
+    cancelled = as.integer(as.character(cancelled))
+  )
+```
+
+## 2.2 Filtering Airlines and Airports
+
+The analysis focuses on American Airlines, Delta Air Lines, and
+United Airlines across ten major airports.
+
+```{r filter-data}
+list_of_airports <- c(
+  "ATL", "DFW", "ORD", "DEN", "LAX",
+  "JFK", "MCO", "LAS", "MIA", "SFO"
+)
+
+data <- data %>%
+  filter(
+    airline %in% c("AA", "DL", "UA"),
+    origin %in% list_of_airports,
+    destination %in% list_of_airports
+  )
+```
+
+## 2.3 Feature Engineering
+
+Scheduled departure and arrival times are converted from HHMM
+format into minutes after midnight.
+
+```{r time-features}
+hhmm_to_minutes <- function(x) {
+  x <- suppressWarnings(as.numeric(as.character(x)))
+
+  hours <- x %/% 100
+  minutes <- x %% 100
+
+  ifelse(
+    is.na(x),
+    NA_real_,
+    hours * 60 + minutes
+  )
+}
+
+if ("scheduled_departure_time" %in% names(data)) {
+  data <- data %>%
+    mutate(
+      scheduled_departure_time_min =
+        hhmm_to_minutes(scheduled_departure_time)
+    )
+}
+
+if ("scheduled_arrival_time" %in% names(data)) {
+  data <- data %>%
+    mutate(
+      scheduled_arrival_time_min =
+        hhmm_to_minutes(scheduled_arrival_time)
+    )
+}
+```
+
+Calendar features are extracted from the flight date.
+
+```{r calendar-features}
+data <- data %>%
+  mutate(
+    year = year(date),
+    month = month(date),
+    day = day(date),
+    weekday = factor(
+      wday(date, week_start = 1),
+      levels = 1:7,
+      labels = c(
+        "Monday", "Tuesday", "Wednesday",
+        "Thursday", "Friday", "Saturday", "Sunday"
+      )
+    )
+  )
+
+if (!"season" %in% names(data)) {
+  data <- data %>%
+    mutate(
+      season = case_when(
+        month %in% c(12, 1, 2) ~ "Winter",
+        month %in% c(3, 4, 5) ~ "Spring",
+        month %in% c(6, 7, 8) ~ "Summer",
+        TRUE ~ "Fall"
+      )
+    )
+}
+
+if (!"departure_period" %in% names(data) &&
+    "scheduled_departure_time_min" %in% names(data)) {
+
+  data <- data %>%
+    mutate(
+      dep_hour = scheduled_departure_time_min %/% 60,
+      departure_period = cut(
+        dep_hour,
+        breaks = c(-Inf, 6, 12, 18, Inf),
+        labels = c(
+          "Early Morning", "Morning",
+          "Afternoon", "Evening"
+        ),
+        right = FALSE
+      )
+    )
+}
+
+data <- data %>%
+  mutate(
+    route = paste(origin, destination, sep = "-")
+  )
+
+data <- data %>%
+  mutate(
+    total_taxi_duration = taxi_out + taxi_in
+  )
+```
+
+
+
+
+## 2.4 Completed Flights
+
+Cancelled flights are excluded because taxi-out and taxi-in durations
+are not observed for flights that never operated. Diverted flights are also excluded,
+because they landed at another airport, so their taxi-in time is not at the
+scheduled destination.
+
+```{r completed-flights}
+taxi_data <- data %>%
+  filter(cancelled == 0, diverted == 0) %>%
+  arrange(date)
+
+cat("Total filtered flights:", nrow(data), "\n")
+cat("Diverted flights removed:", sum(data$cancelled == 0 & data$diverted == 1), "\n")
+cat("Completed, non-diverted flights:", nrow(taxi_data), "\n")
+cat(
+  "Date range:",
+  format(min(taxi_data$date, na.rm = TRUE)),
+  "to",
+  format(max(taxi_data$date, na.rm = TRUE))
+)
+```
+
+# 3. Exploratory Data Analysis
+
+## 3.1 Taxi-Time Distributions
+
+We first examine the distributions of taxi-out and taxi-in durations.
+
+```{r taxi-distributions}
+taxi_long <- taxi_data %>%
+  mutate(
+    total_taxi_duration = taxi_in + taxi_out
+  ) %>%
+  select(taxi_in, taxi_out, total_taxi_duration) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "taxi_type",
+    values_to = "taxi_time"
+  ) %>%
+  filter(!is.na(taxi_time))
+
+ggplot(taxi_long, aes(x = taxi_time)) +
+  geom_histogram(
+    bins = 60,
+    fill = "#2463A6",
+    color = "white"
+  ) +
+  facet_wrap(
+    ~ taxi_type,
+    scales = "free",
+    labeller = as_labeller(c(
+      taxi_in = "Taxi In Time (minutes)",
+      taxi_out = "Taxi Out Time (minutes)", 
+      total_taxi_duration = "Total Taxi Duration (minutes)"
+    ))
+  ) +
+  labs(
+    title = "Distribution of Taxi Times",
+    x = "Taxi Time (minutes)",
+    y = "Number of Flights"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+## 3.2 Log-Transformed Distributions
+
+Log transformations allow us to examine the distributions while reducing the influence of extreme observations.
+
+Zero-valued observations are excluded from the log transformation.
+
+```{r log-distributions}
+taxi_log <- taxi_long %>%
+  filter(taxi_time > 0) %>%
+  mutate(log_taxi_time = log(taxi_time))
+
+ggplot(taxi_log, aes(x = log_taxi_time)) +
+  geom_histogram(
+    bins = 60,
+    fill = "#2463A6",
+    color = "white"
+  ) +
+  facet_wrap(
+    ~ taxi_type,
+    scales = "free",
+    labeller = as_labeller(c(
+      taxi_in = "Log Taxi In Time (log minutes)",
+      taxi_out = "Log Taxi Out Time (log minutes)", 
+      total_taxi_duration = "Log Total Taxi Duration (minutes)"
+    ))
+  ) +
+  labs(
+    title = "Log-Transformed Taxi-Time Distributions",
+    x = "Log Transfored Taxi Time",
+    y = "Number of Flights"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## 3.3 Summary Statistics
+
+```{r taxi-summary}
+taxi_summary <- taxi_data %>%
+  summarise(
+    taxi_out_mean = mean(taxi_out, na.rm = TRUE),
+    taxi_out_median = median(taxi_out, na.rm = TRUE),
+    taxi_out_sd = sd(taxi_out, na.rm = TRUE),
+
+    taxi_in_mean = mean(taxi_in, na.rm = TRUE),
+    taxi_in_median = median(taxi_in, na.rm = TRUE),
+    taxi_in_sd = sd(taxi_in, na.rm = TRUE),
+    
+    taxi_tot_mean = mean(total_taxi_duration, na.rm=TRUE), 
+    taxi_tot_median = median(total_taxi_duration, na.rm=TRUE),
+    taxi_tot_sd = sd(total_taxi_duration, na.rm=TRUE)
+  )
+
+kable(
+  round(taxi_summary, 2),
+  caption = "Summary Statistics for Taxi Times"
+)
+```
+
+```{r}
+ggplot(taxi_long, aes(x = taxi_type, y = taxi_time, fill = taxi_type)) +
+  geom_boxplot(
+    width = 0.4,
+    alpha = 0.85,
+    outlier.alpha = 0.2,
+    show.legend = FALSE
+  ) +
+  stat_summary(
+    fun = mean,
+    geom = "point",
+    shape = 18,
+    size = 3.5,
+    color = "#D95F02"
+  ) +
+  scale_x_discrete(
+    labels = c(
+      taxi_in = "Taxi In Time",
+      taxi_out = "Taxi Out Time",
+      total_taxi_duration = "Total Taxi Duration"
+    )
+  ) +
+  scale_fill_manual(
+    values = c(
+      taxi_in = "#2463A6",
+      taxi_out = "#4A90E2",
+      total_taxi_duration = "#66A61E"
+    )
+  ) +
+  labs(
+    title = "Comparison of Taxi-In, Taxi-Out, and Total Taxi Times",
+    subtitle = "Boxes show median and interquartile range; orange diamonds indicate mean",
+    x = NULL,
+    y = "Time (minutes)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+# 4. Taxi-Out Time and Departure Delays
+
+Taxi-out time measures the duration between an aircraft leaving
+the gate and taking off.
+
+We examine whether longer taxi-out durations are associated with
+greater departure delays.
+
+## 4.1 Grouping Taxi-Out Durations
+
+```{r taxi-out-groups}
+taxi_data <- taxi_data %>%
+  mutate(
+    taxi_out_group = cut(
+      taxi_out,
+      breaks = c(-Inf, 5, 10, 15, 20, 30, 45, 60, Inf),
+      labels = c(
+        "0-5", "5-10", "10-15", "15-20",
+        "20-30", "30-45", "45-60", "60+"
+      ),
+      right = FALSE,
+      ordered_result = TRUE
+    ),
+    departure_delayed = case_when(
+      is.na(departure_delay) ~ NA_integer_,
+      departure_delay >= 15 ~ 1L,
+      TRUE ~ 0L
+    )
+  )
+```
+
+## 4.2 Departure Delay Summary
+
+```{r taxi-out-summary}
+taxi_out_summary <- taxi_data %>%
+  filter(
+    !is.na(taxi_out_group),
+    !is.na(departure_delay)
+  ) %>%
+  group_by(taxi_out_group) %>%
+  summarise(
+    flights = n(),
+    mean_taxi_out = mean(taxi_out, na.rm = TRUE),
+    mean_departure_delay = mean(departure_delay, na.rm = TRUE),
+    median_departure_delay = median(departure_delay, na.rm = TRUE),
+    departure_delay_rate =
+      mean(departure_delayed, na.rm = TRUE) * 100,
+    .groups = "drop"
+  )
+
+kable(
+  taxi_out_summary %>%
+    mutate(
+      across(where(is.numeric), ~ round(.x, 2))
+    ),
+  caption = "Departure Delay Summary by Taxi-Out Duration"
+)
+```
+
+
+Longer taxi-out durations go together with larger departure delays, and the association is strongest when taxi-out exceeds 30 minutes. Note that taxi-out is not part of the departure delay itself, which only measures how late the plane left the gate. The association more likely reflects a common cause: on congested or bad-weather days, flights both leave the gate late and wait longer in the take-off queue.
+
+
+
+## 4.3 Average Departure Delay
+
+```{r taxi-out-mean-delay}
+ggplot(
+  taxi_out_summary,
+  aes(x = taxi_out_group, y = mean_departure_delay)
+) +
+  geom_col(fill = "#2463A6", width = 0.7) +
+  geom_text(
+    aes(label = round(mean_departure_delay, 1)),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  labs(
+    title = "Average Departure Delay by Taxi-Out Time",
+    x = "Taxi-Out Time (minutes)",
+    y = "Average Departure Delay (minutes)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(hjust = 0.5)
+  )
+```
+
+## 4.4 Departure Delay Rate
+
+A flight is classified as delayed when its departure delay is at least
+15 minutes.
+
+```{r taxi-out-delay-rate}
+ggplot(
+  taxi_out_summary,
+  aes(x = taxi_out_group, y = departure_delay_rate)
+) +
+  geom_col(fill = "#D97706", width = 0.7) +
+  geom_text(
+    aes(label = paste0(round(departure_delay_rate, 1), "%")),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  labs(
+    title = "Departure Delay Rate by Taxi-Out Time",
+    x = "Taxi-Out Time (minutes)",
+    y = "Departure Delay Rate (%)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), 
+        plot.title = element_text(hjust = 0.5))
+```
+
+```{r taxi-out-numbers, include = FALSE}
+tos <- taxi_out_summary
+pick <- function(g, v) tos[[v]][tos$taxi_out_group == g]
+n_05 <- pick("0-5", "flights")
+normal <- tos %>% filter(taxi_out_group %in% c("5-10", "10-15", "15-20"))
+normal_share <- 100 * sum(normal$flights) / sum(tos$flights)
+```
+
+**Relationship between taxi-out and departure delay.** The 0–5 minute group has only `r n_05` flights, so its numbers are unreliable. For the usual taxi-out times of 5 to 20 minutes (`r round(normal_share)`% of flights), the delay rate stays between `r round(min(normal$departure_delay_rate), 1)`% and `r round(max(normal$departure_delay_rate), 1)`%. Above 30 minutes both the average delay and the delay rate rise: the average departure delay is `r round(pick("30-45", "mean_departure_delay"), 1)`, `r round(pick("45-60", "mean_departure_delay"), 1)` and `r round(pick("60+", "mean_departure_delay"), 1)` minutes in the 30–45, 45–60 and 60+ minute groups, and `r round(pick("60+", "departure_delay_rate"), 1)`% of flights in the 60+ group are delayed. This is an association, not a causal effect: congestion and bad weather make flights both leave the gate late and wait longer to take off.
+
+
+
+# 5. Taxi-In Time and Arrival Delays
+
+Taxi-in time measures the duration between an aircraft landing
+and reaching its destination gate.
+
+We investigate whether longer taxi-in durations are associated
+with increased arrival delays.
+
+## 5.1 Grouping Taxi-In Durations
+
+```{r taxi-in-groups}
+taxi_data <- taxi_data %>%
+  mutate(
+    taxi_in_group = cut(
+      taxi_in,
+      breaks = c(-Inf, 5, 10, 15, 20, 30, 45, 60, Inf),
+      labels = c(
+        "0-5", "5-10", "10-15", "15-20",
+        "20-30", "30-45", "45-60", "60+"
+      ),
+      right = FALSE,
+      ordered_result = TRUE
+    ),
+    arrival_delayed = case_when(
+      is.na(arrival_delay) ~ NA_integer_,
+      arrival_delay >= 15 ~ 1L,
+      TRUE ~ 0L
+    )
+  )
+```
+
+## 5.2 Arrival Delay Summary by Taxi-In
+
+```{r taxi-in-summary}
+taxi_in_summary <- taxi_data %>%
+  filter(
+    !is.na(taxi_in_group),
+    !is.na(arrival_delay)
+  ) %>%
+  group_by(taxi_in_group) %>%
+  summarise(
+    flights = n(),
+    mean_taxi_in = mean(taxi_in, na.rm = TRUE),
+    mean_arrival_delay = mean(arrival_delay, na.rm = TRUE),
+    median_arrival_delay = median(arrival_delay, na.rm = TRUE),
+    arrival_delay_rate =
+      mean(arrival_delayed, na.rm = TRUE) * 100,
+    .groups = "drop"
+  )
+
+kable(
+  taxi_in_summary %>%
+    mutate(across(where(is.numeric), ~ round(.x, 2))),
+  caption = "Arrival Delay Summary by Taxi-In Duration"
+)
+```
+
+Longer taxi-in durations are strongly associated with larger arrival delays.
+
+
+
+## 5.3 Average Arrival Delay
+
+```{r taxi-in-mean-delay}
+ggplot(
+  taxi_in_summary,
+  aes(x = taxi_in_group, y = mean_arrival_delay)
+) +
+  geom_col(fill = "#2463A6", width = 0.7) +
+  geom_text(
+    aes(label = round(mean_arrival_delay, 1)),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  labs(
+    title = "Average Arrival Delay by Taxi-In Time",
+    x = "Taxi-In Time (minutes)",
+    y = "Average Arrival Delay (minutes)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), 
+        plot.title = element_text(hjust = 0.5))
+```
+
+## 5.4 Arrival Delay Rate
+
+```{r taxi-in-delay-rate}
+ggplot(
+  taxi_in_summary,
+  aes(x = taxi_in_group, y = arrival_delay_rate)
+) +
+  geom_col(fill = "#D97706", width = 0.7) +
+  geom_text(
+    aes(label = paste0(round(arrival_delay_rate, 1), "%")),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  labs(
+    title = "Arrival Delay Rate by Taxi-In Time",
+    x = "Taxi-In Time (minutes)",
+    y = "Arrival Delay Rate (%)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), 
+        plot.title = element_text(hjust = 0.5))
+```
+
+
+```{r taxi-in-numbers, include = FALSE}
+tis <- taxi_in_summary
+pick_in <- function(g, v) tis[[v]][tis$taxi_in_group == g]
+common <- tis %>% filter(taxi_in_group %in% c("5-10", "10-15"))
+common_share <- 100 * sum(common$flights) / sum(tis$flights)
+```
+
+**Taxi-in and arrival delay.** Taxi-in matters more directly than taxi-out, because the arrival delay is measured at the gate, so every extra minute of taxi-in is added to it. In the two most common groups, 5–10 and 10–15 minutes (`r round(common_share)`% of completed flights), the average arrival delay is `r round(pick_in("5-10", "mean_arrival_delay"), 1)` and `r round(pick_in("10-15", "mean_arrival_delay"), 1)` minutes. Once taxi-in exceeds 30 minutes the delay rate rises quickly: `r round(pick_in("30-45", "arrival_delay_rate"), 1)`% of flights with 30–45 minutes of taxi-in are delayed, `r round(pick_in("45-60", "arrival_delay_rate"), 1)`% with 45–60 minutes, and `r round(pick_in("60+", "arrival_delay_rate"), 1)`% with more than 60 minutes. Long taxi-in times usually mean that no gate is free at the destination or that the ramp is congested.
+
+# 6. Total Taxi Duration 
+
+Grouping Total Taxi Durations
+```{r}
+taxi_data <- taxi_data %>%
+  mutate(
+    total_taxi_duration = taxi_out + taxi_in,
+    total_taxi_group = cut(
+      total_taxi_duration,
+      breaks = c(-Inf, 5, 10, 15, 20, 30, 45, 60, Inf),
+      labels = c(
+        "0-5", "5-10", "10-15", "15-20",
+        "20-30", "30-45", "45-60", "60+"
+      ),
+      right = FALSE,
+      ordered_result = TRUE
+    ),
+    arrival_delayed = case_when(
+      is.na(arrival_delay) ~ NA_integer_,
+      arrival_delay >= 15 ~ 1L,
+      TRUE ~ 0L
+    )
+  )
+```
+
+
+Arrival delay summarized by Total Taxi Duration 
+```{r}
+total_taxi_summary <- taxi_data %>%
+  filter(
+    !is.na(total_taxi_group),
+    !is.na(arrival_delay)
+  ) %>%
+  group_by(total_taxi_group) %>%
+  summarise(
+    flights = n(),
+    mean_total_taxi = mean(total_taxi_duration, na.rm = TRUE),
+    mean_arrival_delay = mean(arrival_delay, na.rm = TRUE),
+    median_arrival_delay = median(arrival_delay, na.rm = TRUE),
+    arrival_delay_rate =
+      mean(arrival_delayed, na.rm = TRUE) * 100,
+    .groups = "drop"
+  )
+
+kable(
+  total_taxi_summary %>%
+    mutate(across(where(is.numeric), ~ round(.x, 2))),
+  caption = "Arrival Delay Summary by Total Taxi Duration"
+)
+```
+
+```{r}
+ggplot(
+  total_taxi_summary,
+  aes(x = total_taxi_group, y = mean_arrival_delay)
+) +
+  geom_col(fill = "#2463A6", width = 0.7) +
+  geom_text(
+    aes(label = round(mean_arrival_delay, 1)),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  labs(
+    title = "Average Arrival Delay by Total Taxi Duration",
+    x = "Total Taxi Duration (minutes)",
+    y = "Average Arrival Delay (minutes)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(hjust = 0.5)
+  )
+```
+
+
+Arrival Delay Rate 
+
+```{r}
+ggplot(
+  total_taxi_summary,
+  aes(x = total_taxi_group, y = arrival_delay_rate)
+) +
+  geom_col(fill = "#D97706", width = 0.7) +
+  geom_text(
+    aes(label = paste0(round(arrival_delay_rate, 1), "%")),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  labs(
+    title = "Arrival Delay Rate by Total Taxi Duration",
+    x = "Total Taxi Duration (minutes)",
+    y = "Arrival Delay Rate (%)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(hjust = 0.5)
+  )
+```
+Total taxi duration combines two distinct operational processes. Also, because total taxi time includes taxi-in, which occurs after landing, its association with arrival delay should not be interpreted as evidence that taxi time causes the aircraft to arrive late.
+
+
+# 7. Multiple Linear Regression
+
+We use multiple linear regression to measure how strongly taxi-out and taxi-in times are associated with arrival delay.
+
+We do not model departure delay here. The departure delay only measures how late the plane left the gate, so taxi-out (which happens after leaving the gate) and taxi-in (which happens at the destination, after the departure) cannot add to it. Section 4 already shows their association.
+
+\[
+ArrivalDelay_i =
+\beta_0 + \beta_1 TaxiOut_i +
+\beta_2 TaxiIn_i + \epsilon_i
+\]
+
+Flights on the same day share weather and congestion, so their errors are correlated. We therefore use standard errors clustered by date (`sandwich::vcovCL`).
+
+```{r arrival-regression}
+taxi_arrival_data <- taxi_data %>%
+  select(date, arrival_delay, taxi_out, taxi_in) %>%
+  drop_na()
+
+m_taxi_arrival <- lm(
+  arrival_delay ~ taxi_out + taxi_in,
+  data = taxi_arrival_data
+)
+
+vc_arrival <- vcovCL(m_taxi_arrival, cluster = ~ date, type = "HC0")
+ct_arrival <- coeftest(m_taxi_arrival, vcov = vc_arrival)
+ci_arrival <- coefci(m_taxi_arrival, vcov = vc_arrival)
+
+tibble(
+  Term = c("Intercept", "Taxi-Out Time (min)", "Taxi-In Time (min)"),
+  Estimate = ct_arrival[, 1],
+  `Clustered SE` = ct_arrival[, 2],
+  `95% CI Low` = ci_arrival[, 1],
+  `95% CI High` = ci_arrival[, 2],
+  `p-value` = ifelse(ct_arrival[, 4] < 0.001, "< 0.001", sprintf("%.3f", ct_arrival[, 4]))
+) %>%
+  kable(
+    digits = 3,
+    align = "lrrrrr",
+    caption = "Arrival Delay ~ Taxi-Out + Taxi-In (standard errors clustered by date)"
+  )
+
+glance(m_taxi_arrival) %>%
+  transmute(
+    `Observations (n)` = format(nobs, big.mark = ","),
+    `R-squared` = sprintf("%.4f", r.squared),
+    `Residual Std. Error` = round(sigma, 2)
+  ) %>%
+  kable(align = "rrr", caption = "Model Fit Statistics (Arrival Delay Model)")
+```
+
+```{r arrival-regression-numbers, include = FALSE}
+b_out <- coef(m_taxi_arrival)[["taxi_out"]]
+b_in <- coef(m_taxi_arrival)[["taxi_in"]]
+r2_arrival <- summary(m_taxi_arrival)$r.squared
+```
+
+**Interpretation.** Holding taxi-in fixed, each extra minute of taxi-out is associated with `r round(b_out, 2)` (95% CI `r round(ci_arrival["taxi_out", 1], 2)` to `r round(ci_arrival["taxi_out", 2], 2)`) more minutes of arrival delay. Each extra minute of taxi-in is associated with `r round(b_in, 2)` (95% CI `r round(ci_arrival["taxi_in", 1], 2)` to `r round(ci_arrival["taxi_in", 2], 2)`) more minutes, close to the one-for-one effect we expect because taxi-in is part of the time to the gate. The taxi-out coefficient is above 1, which suggests that long taxi-out times also mark congested days on which flights leave the gate late. Together the two taxi times explain only `r round(100 * r2_arrival, 1)`% of the variation in arrival delay ($R^2$): taxiing matters for individual flights, but most of the variation in arrival delay comes from other factors.
+
+## 7.1 Diagnostics
+
+```{r arrival-diagnostics, fig.width = 10, fig.height = 4}
+set.seed(628)
+diag_df <- tibble(
+  fitted = fitted(m_taxi_arrival),
+  resid = resid(m_taxi_arrival)
+) %>%
+  slice_sample(n = 20000)
+
+p_resid <- ggplot(diag_df, aes(fitted, resid)) +
+  geom_point(alpha = 0.1, size = 0.6) +
+  geom_smooth(se = FALSE, color = "#D95F02", method = "loess", formula = y ~ x) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  coord_cartesian(ylim = c(-100, 300)) +
+  labs(title = "Residuals vs fitted (random 20,000 flights)",
+       x = "Fitted arrival delay (min)", y = "Residual (min)") +
+  theme_minimal(base_size = 11)
+
+p_qq <- ggplot(diag_df, aes(sample = resid)) +
+  stat_qq(alpha = 0.2, size = 0.6) +
+  stat_qq_line(color = "#D95F02") +
+  labs(title = "Normal Q-Q plot of residuals",
+       x = "Theoretical quantile", y = "Residual (min)") +
+  theme_minimal(base_size = 11)
+
+gridExtra::grid.arrange(p_resid, p_qq, ncol = 2)
+```
+
+The residuals are strongly right-skewed, because a few flights have very long delays, and their spread grows with the fitted value. The normal-theory standard errors would therefore be unreliable, which is why we report standard errors clustered by date. The skewness is also why we do not use this linear model to predict, and why Section 8 uses quantile regression instead.
+
+
+# 8. Predicting the Taxi Times of a Flight
+
+The app must tell a passenger whether taxi-out or taxi-in is likely to be a big factor for their flight. Actual taxi times are only known after the flight, so we cannot use them for this. Instead we predict the taxi-out and taxi-in times of a flight from information known when booking: the airline, the origin and destination airports and the scheduled departure and arrival times, the inputs the assignment requires.
+
+Taxi times are right-skewed with a long tail (Section 3), so a mean and a symmetric interval would be misleading. We use **quantile regression** and estimate three quantiles for each flight:
+
+- the 50th percentile (median): the typical taxi time for such a flight;
+- the 5th and 95th percentiles: about 90% of similar flights fall between them.
+
+This is the same approach as our departure and arrival delay models, so the app can show all of them in the same way.
+
+## 8.1 Features
+
+Scheduled times are entered as periodic (Fourier) terms, so that 23:59 and 00:01 are close. Calendar features follow the delay models.
+
+```{r taxi-model-features}
+to_hour <- function(x) {
+  x <- as.numeric(x)
+  (x %/% 100 + (x %% 100) / 60) %% 24
+}
+
+taxi_add_features <- function(df) {
+  df %>%
+    mutate(
+      dep_hour = to_hour(scheduled_departure_time),
+      arr_hour = to_hour(scheduled_arrival_time),
+      dep_sin24 = sin(2 * pi * dep_hour / 24), dep_cos24 = cos(2 * pi * dep_hour / 24),
+      dep_sin12 = sin(4 * pi * dep_hour / 24), dep_cos12 = cos(4 * pi * dep_hour / 24),
+      arr_sin24 = sin(2 * pi * arr_hour / 24), arr_cos24 = cos(2 * pi * arr_hour / 24),
+      arr_sin12 = sin(4 * pi * arr_hour / 24), arr_cos12 = cos(4 * pi * arr_hour / 24),
+      weekday = factor(wday(date, week_start = 1), levels = 1:7,
+                       labels = c("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")),
+      .wd = wday(date, week_start = 1),
+      .dd = day(date),
+      holiday_period = case_when(
+        holiday == "Thanksgiving" & .wd <= 4 ~ "Thanksgiving before",
+        holiday == "Thanksgiving"            ~ "Thanksgiving after",
+        holiday == "Christmas" & .dd <= 25   ~ "Christmas before",
+        holiday == "Christmas"               ~ "Christmas after",
+        TRUE                                 ~ holiday
+      ),
+      holiday_period = factor(holiday_period, levels = c(
+        "No", "Labor Day", "Thanksgiving before", "Thanksgiving after",
+        "Christmas before", "Christmas after")),
+      year = as.character(year)
+    ) %>%
+    select(-.wd, -.dd)
+}
+
+taxi_model_data <- taxi_data %>%
+  filter(!is.na(taxi_out), !is.na(taxi_in)) %>%
+  taxi_add_features()
+
+cat("Flights with both taxi times:", nrow(taxi_model_data),
+    "(removed for a missing taxi time:", nrow(taxi_data) - nrow(taxi_model_data), ")\n")
+```
+
+## 8.2 Candidate models and rolling cross-validation
+
+For each outcome we compare five models, from the airport alone to a model in which each airline has its own taxi times at each airport (for example, a hub carrier may use a terminal close to its runways). United has no flights from or to JFK in the data, so that one airline–airport term cannot be estimated and is set to 0.
+
+We use the same rolling cross-validation as the other models: we predict October, November and December 2024 and September, October and November 2025 in turn, each time training on all earlier flights. We score the predicted quantiles with the **pinball loss** (the standard loss for quantiles; lower is better), averaged over the three quantiles, and check how often the actual taxi time falls inside the predicted 5%–95% range (it should be about 90%).
+
+```{r taxi-model-formulas}
+taxi_taus <- c(0.05, 0.50, 0.95)
+dep_terms <- "dep_sin24 + dep_cos24 + dep_sin12 + dep_cos12"
+arr_terms <- "arr_sin24 + arr_cos24 + arr_sin12 + arr_cos12"
+flight_terms <- paste("airline + origin + destination + origin_hub + destination_hub +",
+                      dep_terms, "+", arr_terms)
+
+taxi_formulas <- list(
+  taxi_out = list(
+    airport                = "~ origin",
+    airport_time           = paste("~ origin +", dep_terms),
+    flight                 = paste("~", flight_terms),
+    flight_calendar        = paste("~", flight_terms, "+ weekday + year + holiday_period"),
+    airline_by_airport     = paste("~ airline * origin + destination + destination_hub +",
+                                   dep_terms, "+", arr_terms)
+  ),
+  taxi_in = list(
+    airport                = "~ destination",
+    airport_time           = paste("~ destination +", arr_terms),
+    flight                 = paste("~", flight_terms),
+    flight_calendar        = paste("~", flight_terms, "+ weekday + year + holiday_period"),
+    airline_by_airport     = paste("~ airline * destination + origin + origin_hub +",
+                                   dep_terms, "+", arr_terms)
+  )
+)
+
+# Fit the three quantiles; columns that cannot be estimated (e.g. UA at JFK) get 0.
+fit_taxi_quantiles <- function(rhs, outcome, df) {
+  tt <- terms(as.formula(rhs))
+  mf <- model.frame(tt, df)
+  X <- model.matrix(tt, mf)
+  keep <- !is.na(lm.fit(X, df[[outcome]])$coefficients)
+  B <- matrix(0, ncol(X), length(taxi_taus),
+              dimnames = list(colnames(X), paste0("q", 100 * taxi_taus)))
+  for (k in seq_along(taxi_taus)) {
+    B[keep, k] <- rq.fit(X[, keep, drop = FALSE], df[[outcome]],
+                         tau = taxi_taus[k], method = "fn")$coefficients
+  }
+  list(terms = delete.response(tt), xlevels = .getXlevels(tt, mf), coef = B,
+       taus = taxi_taus)
+}
+
+# Predicted quantiles before sorting (used to count crossings).
+predict_taxi_raw <- function(mod, newdata) {
+  X <- model.matrix(mod$terms, model.frame(mod$terms, newdata, xlev = mod$xlevels))
+  X %*% mod$coef
+}
+
+# Predicted quantiles, sorted so that they never cross.
+predict_taxi_quantiles <- function(mod, newdata) {
+  q <- t(apply(predict_taxi_raw(mod, newdata), 1, sort))
+  colnames(q) <- c("q05", "q50", "q95")
+  as_tibble(q)
+}
+
+pinball_loss <- function(y, q) {
+  mean(sapply(seq_along(taxi_taus), function(k) {
+    u <- y - q[[k]]
+    mean(pmax(taxi_taus[k] * u, (taxi_taus[k] - 1) * u))
+  }))
+}
+
+taxi_folds <- tibble(
+  start = as.Date(c("2024-10-01", "2024-11-01", "2024-12-01",
+                    "2025-09-01", "2025-10-01", "2025-11-01")),
+  end   = as.Date(c("2024-11-01", "2024-12-01", "2025-01-01",
+                    "2025-10-01", "2025-11-01", "2025-12-01"))
+)
+```
+
+```{r taxi-cv, cache = TRUE}
+# Warnings from the solver are collected and examined in Section 8.5.
+cv_warnings <- character(0)
+taxi_cv <- list()
+taxi_oos <- list()
+for (i in seq_len(nrow(taxi_folds))) {
+  train <- taxi_model_data %>% filter(date < taxi_folds$start[i])
+  test  <- taxi_model_data %>% filter(date >= taxi_folds$start[i], date < taxi_folds$end[i])
+  # a year not yet seen in training (September 2025) is predicted as the latest year
+  test$year[!test$year %in% train$year] <- max(train$year)
+
+  for (outcome in names(taxi_formulas)) {
+    for (nm in names(taxi_formulas[[outcome]])) {
+      mod <- withCallingHandlers(
+        fit_taxi_quantiles(taxi_formulas[[outcome]][[nm]], outcome, train),
+        warning = function(w) {
+          cv_warnings <<- c(cv_warnings, paste(outcome, nm, conditionMessage(w)))
+          invokeRestart("muffleWarning")
+        })
+      raw <- predict_taxi_raw(mod, test)
+      q <- predict_taxi_quantiles(mod, test)
+      y <- test[[outcome]]
+      taxi_cv[[length(taxi_cv) + 1]] <- tibble(
+        test_month = format(taxi_folds$start[i], "%Y-%m"), outcome = outcome, model = nm,
+        pinball = pinball_loss(y, q),
+        coverage_90 = mean(y >= q$q05 & y <= q$q95),
+        mae_median = mean(abs(y - q$q50)),
+        n_test = length(y),
+        n_crossing = sum(raw[, 1] > raw[, 2] | raw[, 2] > raw[, 3]),
+        n_below_1 = sum(q$q05 < 1),
+        width_90 = mean(q$q95 - q$q05),
+        below_q05 = mean(y < q$q05),
+        above_q95 = mean(y > q$q95)
+      )
+      if (nm == "airline_by_airport") {
+        taxi_oos[[length(taxi_oos) + 1]] <- bind_cols(
+          test %>% select(date, airline, origin, destination), q) %>%
+          mutate(outcome = outcome, y = y)
+      }
+    }
+  }
+}
+taxi_cv <- bind_rows(taxi_cv)
+taxi_oos <- bind_rows(taxi_oos)
+```
+
+```{r taxi-cv-results}
+taxi_cv %>%
+  group_by(outcome, model) %>%
+  summarise(across(c(pinball, coverage_90, mae_median), mean), .groups = "drop") %>%
+  group_by(outcome) %>%
+  mutate(improvement_vs_airport = 100 * (1 - pinball / pinball[model == "airport"])) %>%
+  ungroup() %>%
+  arrange(outcome, pinball) %>%
+  kable(digits = 3, col.names = c("Outcome", "Model", "Pinball loss", "90% range coverage",
+                                  "MAE of median prediction (min)", "Improvement over airport only (%)"),
+        caption = "Rolling cross-validation, averaged over six test months")
+
+taxi_cv %>%
+  select(test_month, outcome, model, pinball) %>%
+  pivot_wider(names_from = model, values_from = pinball) %>%
+  kable(digits = 3, caption = "Pinball loss by test month")
+```
+
+```{r taxi-cv-numbers, include = FALSE}
+cv_mean <- taxi_cv %>% group_by(outcome, model) %>%
+  summarise(pinball = mean(pinball), coverage_90 = mean(coverage_90),
+            mae_median = mean(mae_median), .groups = "drop")
+gain <- function(o) {
+  x <- cv_mean %>% filter(outcome == o)
+  100 * (1 - x$pinball[x$model == "airline_by_airport"] / x$pinball[x$model == "airport"])
+}
+cov_sel <- cv_mean %>% filter(model == "airline_by_airport")
+best_months <- taxi_cv %>%
+  group_by(test_month, outcome) %>%
+  summarise(best = model[which.min(pinball)],
+            gap = pinball[model == "airline_by_airport"] - min(pinball), .groups = "drop")
+n_best <- sum(best_months$best == "airline_by_airport")
+max_gap <- max(best_months$gap)
+```
+
+**Selected model.** The model with airline-specific airport effects (`airline_by_airport`) has the lowest average pinball loss for both taxi-out and taxi-in. It is the best model in `r n_best` of the `r nrow(best_months)` month–outcome combinations; where another model is better, the difference is at most `r round(max_gap, 3)`. Adding calendar terms (weekday, year, holidays) helps less than letting each airline differ by airport, so the selected model uses only the inputs the assignment requires. The gains are modest: the pinball loss is `r round(gain("taxi_out"), 1)`% lower than the airport-only model for taxi-out and `r round(gain("taxi_in"), 1)`% lower for taxi-in. Most of the variation in taxi times comes from day-to-day conditions (weather, congestion) that are not known when booking, so the predicted range is wide and is the most useful part of the prediction. The 5%–95% range covered `r round(100 * cov_sel$coverage_90[cov_sel$outcome == "taxi_out"], 1)`% of taxi-out times and `r round(100 * cov_sel$coverage_90[cov_sel$outcome == "taxi_in"], 1)`% of taxi-in times in the test months, close to the intended 90%.
+
+**Checks on the predicted ranges (selected model, all six test months).** The three quantiles are fitted separately, so in principle the 5th percentile could come out above the median (a "crossing"). We count crossings before sorting, and also report how wide the ranges are and how the misses split between the two ends.
+
+```{r taxi-interval-checks}
+taxi_cv %>%
+  filter(model == "airline_by_airport") %>%
+  group_by(outcome) %>%
+  summarise(
+    `Test flights` = sum(n_test),
+    `Crossings before sorting` = sum(n_crossing),
+    `Predicted 5th pct. below 1 min` = sum(n_below_1),
+    `Average width of 90% range (min)` = weighted.mean(width_90, n_test),
+    `Below the range (%)` = 100 * weighted.mean(below_q05, n_test),
+    `Above the range (%)` = 100 * weighted.mean(above_q95, n_test),
+    .groups = "drop"
+  ) %>%
+  kable(digits = 1, caption = "Predicted 5%-95% ranges in the test months (selected model)")
+```
+
+```{r taxi-interval-numbers, include = FALSE}
+ic <- taxi_cv %>% filter(model == "airline_by_airport") %>% group_by(outcome) %>%
+  summarise(cross = sum(n_crossing), width = weighted.mean(width_90, n_test),
+            below = 100 * weighted.mean(below_q05, n_test),
+            above = 100 * weighted.mean(above_q95, n_test), .groups = "drop")
+icv <- function(o, v) ic[[v]][ic$outcome == o]
+```
+
+Crossings are essentially absent (`r icv("taxi_out", "cross")` for taxi-out and `r icv("taxi_in", "cross")` for taxi-in), so sorting the predictions is only a safeguard. The ranges are wide, about `r round(icv("taxi_out", "width"))` minutes for taxi-out and `r round(icv("taxi_in", "width"))` minutes for taxi-in, because taxi times vary a lot from day to day. About `r round(icv("taxi_out", "below"), 1)`% of taxi-out times fall below the range and `r round(icv("taxi_out", "above"), 1)`% above it (taxi-in: `r round(icv("taxi_in", "below"), 1)`% and `r round(icv("taxi_in", "above"), 1)`%), against 5% at each end by design.
+
+## 8.3 Coverage check by airport
+
+The overall coverage could hide airports where the range is too narrow. We check the out-of-sample coverage of the selected model for each airport (taxi-out by origin, taxi-in by destination).
+
+```{r taxi-coverage-airport, fig.width = 9, fig.height = 4}
+cov_airport <- taxi_oos %>%
+  mutate(airport = if_else(outcome == "taxi_out", origin, destination),
+         outcome = recode(outcome, taxi_out = "Taxi-out (by origin)", taxi_in = "Taxi-in (by destination)")) %>%
+  group_by(outcome, airport) %>%
+  summarise(coverage = mean(y >= q05 & y <= q95), n = n(), .groups = "drop") %>%
+  mutate(se = sqrt(coverage * (1 - coverage) / n))
+lowest <- cov_airport %>% arrange(coverage) %>% slice(1:2)
+
+cov_airport %>%
+  ggplot(aes(x = airport, y = 100 * coverage)) +
+  geom_hline(yintercept = 90, linetype = "dashed", color = "grey40") +
+  geom_pointrange(aes(ymin = 100 * (coverage - 1.96 * se), ymax = 100 * (coverage + 1.96 * se)),
+                  color = "#2463A6") +
+  facet_wrap(~ outcome) +
+  labs(title = "Share of test flights inside the predicted 5%-95% range",
+       subtitle = "Dashed line: the intended 90%", x = NULL, y = "Coverage (%)") +
+  theme_minimal(base_size = 12)
+```
+
+Coverage ranges from `r round(100 * min(cov_airport$coverage), 1)`% to `r round(100 * max(cov_airport$coverage), 1)`% across airports. It is close to 90% overall, but the range is too narrow at some airports, most clearly for `r sub(" \\(.*", "", tolower(lowest$outcome[1]))` at `r lowest$airport[1]` (`r round(100 * lowest$coverage[1], 1)`%) and `r sub(" \\(.*", "", tolower(lowest$outcome[2]))` at `r lowest$airport[2]` (`r round(100 * lowest$coverage[2], 1)`%). Because flights on the same day share conditions, the misses cluster on a few bad days rather than being spread evenly, so the coverage of a single month can be lower than 90%.
+
+## 8.4 Which factors matter (H1–H3)
+
+Quantile regression gives the prediction. To test our hypotheses about airlines (H1), hubs (H2) and airports (H3) we also fit a linear model on log taxi time, so that each coefficient is a percentage difference (strictly, a difference in the geometric mean of taxi time). This model is used only for these tests; the predictions come from the quantile regression above. We use the main-effects model (`flight`) so that the hub effect is estimable, and standard errors clustered by date.
+
+```{r taxi-hypotheses}
+taxi_effects <- bind_rows(lapply(c("taxi_out", "taxi_in"), function(outcome) {
+  fit <- lm(as.formula(paste0("log(", outcome, ") ~ ", flight_terms)), data = taxi_model_data)
+  vc <- vcovCL(fit, cluster = ~ date, type = "HC0")
+  est <- coef(fit)
+  se <- sqrt(diag(vc))
+  tibble(outcome = outcome, term = names(est), est = est, se = se)
+})) %>%
+  filter(str_detect(term, "^airline|_hub|^origin|^destination")) %>%
+  mutate(
+    pct = 100 * (exp(est) - 1),
+    pct_low = 100 * (exp(est - 1.96 * se) - 1),
+    pct_high = 100 * (exp(est + 1.96 * se) - 1),
+    p_value = 2 * pnorm(-abs(est / se))
+  )
+
+taxi_effects %>%
+  filter(str_detect(term, "^airline|_hub")) %>%
+  transmute(Outcome = outcome, Term = term,
+            `Difference (%)` = pct, `95% CI low` = pct_low, `95% CI high` = pct_high,
+            `p-value` = ifelse(p_value < 0.001, "< 0.001", sprintf("%.3f", p_value))) %>%
+  kable(digits = 1, caption = "Airline (reference AA) and own-hub effects on taxi time, % difference")
+```
+
+```{r taxi-airport-effects, fig.width = 9, fig.height = 4.5}
+taxi_effects %>%
+  filter((outcome == "taxi_out" & str_detect(term, "^origin[A-Z]")) |
+         (outcome == "taxi_in" & str_detect(term, "^destination[A-Z]"))) %>%
+  mutate(airport = str_remove(term, "^origin|^destination"),
+         outcome = recode(outcome, taxi_out = "Taxi-out at origin", taxi_in = "Taxi-in at destination")) %>%
+  ggplot(aes(x = pct, y = reorder(airport, pct))) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+  geom_pointrange(aes(xmin = pct_low, xmax = pct_high), color = "#2463A6") +
+  facet_wrap(~ outcome, scales = "free_x") +
+  labs(title = "Airport effects on taxi time (reference: ATL)",
+       subtitle = "Other factors held fixed; 95% CI clustered by date",
+       x = "Difference from ATL (%)", y = NULL) +
+  theme_minimal(base_size = 12)
+```
+
+```{r taxi-effect-numbers, include = FALSE}
+eff <- function(o, t) taxi_effects %>% filter(outcome == o, term == t)
+```
+
+```{r taxi-effect-summary, include = FALSE}
+med_out <- median(taxi_model_data$taxi_out)
+med_in <- median(taxi_model_data$taxi_in)
+air_out <- taxi_effects %>% filter(outcome == "taxi_out", str_detect(term, "^origin[A-Z]")) %>%
+  mutate(airport = str_remove(term, "^origin")) %>% arrange(desc(pct))
+air_in <- taxi_effects %>% filter(outcome == "taxi_in", str_detect(term, "^destination[A-Z]")) %>%
+  mutate(airport = str_remove(term, "^destination")) %>% arrange(desc(pct))
+```
+
+**Interpretation.** The airport has the largest effect (H3). Compared with ATL, taxi-out is about `r round(air_out$pct[1])`% longer at `r air_out$airport[1]` and `r round(air_out$pct[2])`% longer at `r air_out$airport[2]`, and taxi-in is about `r round(air_in$pct[1])`% longer at `r air_in$airport[1]` and `r round(air_in$pct[2])`% longer at `r air_in$airport[2]`. Among airlines (H1), United's taxi-out is `r round(eff("taxi_out", "airlineUA")$pct, 1)`% longer than American's (95% CI `r round(eff("taxi_out", "airlineUA")$pct_low, 1)`% to `r round(eff("taxi_out", "airlineUA")$pct_high, 1)`%), about `r round(med_out * eff("taxi_out", "airlineUA")$pct / 100, 1)` minutes on a typical `r med_out`-minute taxi-out; the other airline differences are within a few percent. Flying in or out of the airline's own hub (H2) shortens taxi times slightly: taxi-in at the airline's hub is `r round(-eff("taxi_in", "destination_hubTRUE")$pct, 1)`% shorter (95% CI `r round(-eff("taxi_in", "destination_hubTRUE")$pct_high, 1)`% to `r round(-eff("taxi_in", "destination_hubTRUE")$pct_low, 1)`%), holding the airport and the airline fixed. With this many flights the hub effects are statistically significant, but on a typical `r med_in`-minute taxi-in this is only about `r round(med_in * -eff("taxi_in", "destination_hubTRUE")$pct / 100, 1)` minutes, much smaller than the airport differences.
+
+## 8.5 Final model for the app
+
+We refit the selected model on all flights and save it for the app. The app compares a flight's predicted median with two typical values: the median over all flights in our data (does taxiing add more time than for a typical flight?) and the median at that airport (is this airline or time of day slower than usual there?).
+
+```{r taxi-final}
+final_warnings <- character(0)
+taxi_models <- lapply(c(taxi_out = "taxi_out", taxi_in = "taxi_in"), function(outcome) {
+  withCallingHandlers(
+    fit_taxi_quantiles(taxi_formulas[[outcome]][["airline_by_airport"]], outcome, taxi_model_data),
+    warning = function(w) {
+      final_warnings <<- c(final_warnings, paste(outcome, conditionMessage(w)))
+      invokeRestart("muffleWarning")
+    })
+})
+final_warnings
+# drop the formula environment so the saved file does not carry the data
+for (o in c("taxi_out", "taxi_in")) attr(taxi_models[[o]]$terms, ".Environment") <- baseenv()
+taxi_models$typical <- c(taxi_out = median(taxi_model_data$taxi_out),
+                         taxi_in = median(taxi_model_data$taxi_in))
+# typical (median) taxi times of the airport, used by the app for a second comparison
+taxi_models$typical_airport <- list(
+  taxi_out = tapply(taxi_model_data$taxi_out, taxi_model_data$origin, median),
+  taxi_in = tapply(taxi_model_data$taxi_in, taxi_model_data$destination, median)
+)
+taxi_models$data_dates <- range(taxi_model_data$date)
+
+dir.create("models", showWarnings = FALSE)
+saveRDS(taxi_models, "models/taxi_models.rds")
+
+# example: AA, DFW -> LAX, departing 08:00 and arriving 09:30
+example <- tibble(airline = "AA", origin = "DFW", destination = "LAX",
+                  origin_hub = TRUE, destination_hub = TRUE,
+                  scheduled_departure_time = 800, scheduled_arrival_time = 930) %>%
+  mutate(date = as.Date("2025-12-09"), holiday = "No", year = 2025) %>%
+  taxi_add_features()
+
+bind_rows(
+  predict_taxi_quantiles(taxi_models$taxi_out, example) %>% mutate(outcome = "Taxi-out at DFW"),
+  predict_taxi_quantiles(taxi_models$taxi_in, example) %>% mutate(outcome = "Taxi-in at LAX")
+) %>%
+  select(outcome, q05, q50, q95) %>%
+  kable(digits = 1, col.names = c("", "5th percentile", "Median", "95th percentile"),
+        caption = "Example prediction (minutes)")
+```
+
+## 8.6 Check of the solver warnings
+
+The interior-point solver (`method = "fn"`) printed the warning *"possibly singular design"* for some quantiles, in cross-validation (`r length(cv_warnings)` of 180 fits) and in the final fit (`r length(final_warnings)` of 6). We check what causes it and whether it matters.
+
+```{r taxi-solver-check}
+solver_check <- bind_rows(lapply(c("taxi_out", "taxi_in"), function(outcome) {
+  mod <- taxi_models[[outcome]]
+  X <- model.matrix(mod$terms, model.frame(mod$terms, taxi_model_data, xlev = mod$xlevels))
+  keep <- rowSums(abs(mod$coef)) != 0
+  X <- X[, keep]
+  y <- taxi_model_data[[outcome]]
+  bind_rows(lapply(seq_along(taxi_taus), function(k) {
+    tau <- taxi_taus[k]
+    loss <- function(b) { u <- y - X %*% b; mean(pmax(tau * u, (tau - 1) * u)) }
+    b_fn <- mod$coef[keep, k]
+    b_pfn <- suppressWarnings(rq.fit(X, y, tau = tau, method = "pfn")$coefficients)
+    tibble(outcome = outcome, quantile = tau,
+           condition_number = kappa(X),
+           loss_fn = loss(b_fn), loss_pfn = loss(b_pfn),
+           max_pred_diff_min = max(abs(X %*% (b_fn - b_pfn))))
+  }))
+}))
+
+solver_check %>%
+  kable(digits = 4, col.names = c("Outcome", "Quantile", "Condition number of X",
+                                  "Loss (fn)", "Loss (pfn)", "Max. prediction difference (min)"),
+        caption = "Final model: solver check")
+```
+
+The design matrix is well conditioned (condition number about `r round(min(solver_check$condition_number))`), and the column that cannot be estimated (United at JFK) is already removed, so the design itself is not singular. A likely source of the warning is the response: taxi times are whole minutes, so many flights share exactly the same value, the optimal coefficients are then not unique, and the interior-point method can hit a near-singular step in its last iterations. Whatever the exact cause, it does not affect the result: a second solver (`method = "pfn"`) reaches the same loss for every quantile, and its predictions differ from the saved model's by at most `r sprintf("%.3f", max(solver_check$max_pred_diff_min))` minutes. The saved model is therefore usable as fitted.
+
+# 9. Conclusion
+
+- **Taxi-in is a direct contributor to arrival delay.** Arrival delay is measured at the gate, so each extra minute of taxi-in adds almost one minute to it (Section 7), and almost all flights with more than an hour of taxi-in arrive late (Section 5).
+- **Taxi-out is not part of the departure delay**, but long taxi-out times go together with late departures and late arrivals, because both are caused by congestion and bad weather.
+- **Taxi times explain only a small share of the variation in arrival delay** ($R^2$ of `r round(100 * r2_arrival, 1)`%): they matter for individual flights, but most of the variation comes from other factors.
+- **Taxi times can be predicted only partly in advance.** The airport is the main predictable factor, followed by the airline at that airport and the time of day. The quantile regression gives each flight a median and a 5%–95% range that covers close to 90% of flights out of sample overall (less at a few airports), and the app uses it to tell a passenger whether taxiing is likely to add time to their flight.
+
+These are observational associations, not causal effects. Airport congestion, weather and scheduling influence both taxi durations and delays.
