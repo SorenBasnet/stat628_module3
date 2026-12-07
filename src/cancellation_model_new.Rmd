@@ -1,0 +1,737 @@
+---
+title: "Cancellation model"
+output:
+  html_document:
+    toc: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+```
+
+# 0. Setup
+
+```{r cancel-libraries}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(pROC)
+library(sandwich)
+```
+
+The derived variables follow the same definitions as in the departure and arrival analyses, so all three models use the same holiday periods and time terms.
+
+```{r cancel-helpers}
+# "hhmm" local clock time (e.g. 1745) -> decimal hour (17.75)
+cancel_to_hour = function(hhmm) {
+  (hhmm %/% 100 + (hhmm %% 100) / 60) %% 24
+}
+
+cancel_add_features = function(df) {
+  df |>
+    mutate(
+      dep_hour = cancel_to_hour(scheduled_departure_time),
+      arr_hour = cancel_to_hour(scheduled_arrival_time),
+      weekday  = factor(lubridate::wday(date, week_start = 1), levels = 1:7,
+                        labels = c("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")),
+
+      # periodic (Fourier) time terms: the same value at 0:00 and 24:00
+      dep_sin24 = sin(2 * pi * dep_hour / 24), dep_cos24 = cos(2 * pi * dep_hour / 24),
+      dep_sin12 = sin(4 * pi * dep_hour / 24), dep_cos12 = cos(4 * pi * dep_hour / 24),
+      arr_sin24 = sin(2 * pi * arr_hour / 24), arr_cos24 = cos(2 * pi * arr_hour / 24),
+      arr_sin12 = sin(4 * pi * arr_hour / 24), arr_cos12 = cos(4 * pi * arr_hour / 24),
+
+      # holiday periods: both holidays split; "before" includes the holiday itself
+      .wd = lubridate::wday(date, week_start = 1),   # Thu = 4
+      .dd = lubridate::day(date),
+      .h  = as.character(holiday),
+      holiday_period = case_when(
+        .h == "Thanksgiving" & .wd <= 4 ~ "Thanksgiving before",
+        .h == "Thanksgiving"            ~ "Thanksgiving after",
+        .h == "Christmas" & .dd <= 25   ~ "Christmas before",
+        .h == "Christmas"               ~ "Christmas after",
+        TRUE                            ~ .h
+      ),
+      holiday_period = factor(holiday_period, levels = c(
+        "No", "Labor Day", "Thanksgiving before", "Thanksgiving after",
+        "Christmas before", "Christmas after")),
+      month = factor(lubridate::month(date), levels = 9:12,
+                     labels = c("Sep", "Oct", "Nov", "Dec"))
+    ) |>
+    select(-.wd, -.dd, -.h)
+}
+```
+
+# 1. Data
+
+We model all flights in scope, including those later cancelled. The outcome is whether the flight was cancelled.
+
+```{r cancel-data}
+flights = readRDS("stat628_airplanes/cleaned_flights.rds")
+
+cancel_data = flights |>
+  mutate(cancelled = as.integer(cancelled), year = as.character(year)) |>
+  cancel_add_features() |>
+  mutate(row_id = row_number())
+
+stopifnot(!anyNA(cancel_data$holiday_period), all(cancel_data$cancelled %in% 0:1))
+
+cancel_data |>
+  summarise(flights       = n(),
+            cancellations = sum(cancelled),
+            cancel_pct    = round(100 * mean(cancelled), 2),
+            days          = n_distinct(date))
+```
+
+**Data splits.** These follow the departure and arrival analyses.
+
+- **Training data:** flights before December 1, 2024. The exploration in Section 2 uses only these flights.
+- **Rolling cross-validation:** we predict October, November and December 2024 in turn, each time training on all earlier flights.
+- **2025 check:** to compare with the boosted-tree model, we train on flights up to September 23, 2025 and predict September 24 to November 30, 2025, the same split the boosted-tree model used.
+- **Final fit:** all flights, for the app.
+
+```{r cancel-splits}
+cancel_dev     = cancel_data |> filter(date < as.Date("2024-12-01"))
+cancel_cv_data = cancel_data |> filter(date < as.Date("2025-01-01"))
+
+cancel_data |>
+  mutate(sample = case_when(date < as.Date("2024-12-01") ~ "Training (before Dec 2024)",
+                            date < as.Date("2025-01-01") ~ "Dec 2024",
+                            TRUE                         ~ "2025")) |>
+  group_by(sample) |>
+  summarise(flights = n(), cancellations = sum(cancelled),
+            cancel_pct = round(100 * mean(cancelled), 2),
+            first_date = min(date), last_date = max(date), .groups = "drop")
+```
+
+# 2. Exploration (training data only)
+
+## 2.1 Cancellations over time
+
+```{r cancel-daily, fig.width = 9, fig.height = 3.5}
+cancel_daily = cancel_dev |>
+  group_by(date) |>
+  summarise(flights = n(), cancellations = sum(cancelled), .groups = "drop")
+
+ggplot(cancel_daily, aes(date, cancellations)) +
+  geom_col(fill = "#B91C1C", width = 1) +
+  facet_wrap(~ lubridate::year(date), scales = "free_x") +
+  labs(x = NULL, y = "Cancelled flights per day") +
+  theme_minimal()
+
+cancel_daily |>
+  arrange(desc(cancellations)) |>
+  mutate(share_of_all = round(100 * cumsum(cancellations) / sum(cancel_daily$cancellations), 1)) |>
+  slice_head(n = 8)
+
+cancel_dev |>
+  filter(cancelled == 1) |>
+  count(cancellation_code) |>
+  mutate(cause = recode(cancellation_code, A = "Airline", B = "Weather",
+                        C = "National Air System", D = "Security"),
+         pct = round(100 * n / sum(n), 1))
+```
+
+Most days have no or very few cancellations; a small number of disruption days account for a large share of them. This means flights on the same day are strongly dependent, which we account for with date-clustered standard errors in Section 4.
+
+## 2.2 Airline, airports and hubs
+
+```{r cancel-groups, fig.width = 9, fig.height = 4.5}
+# observed cancellation rate with a 95% interval that resamples whole days
+cancel_rate_by = function(df, var, B = 500) {
+  agg = df |>
+    group_by(date, group = .data[[var]]) |>
+    summarise(c = sum(cancelled), n = n(), .groups = "drop")
+  est = agg |>
+    group_by(group) |>
+    summarise(flights = sum(n), cancellations = sum(c), rate = sum(c) / sum(n), .groups = "drop")
+  days = split(agg, agg$date)
+  set.seed(628)
+  boot = replicate(B, {
+    b = bind_rows(days[sample(names(days), replace = TRUE)]) |>
+      group_by(group) |>
+      summarise(rate = sum(c) / sum(n), .groups = "drop")
+    b$rate[match(est$group, b$group)]
+  })
+  est |>
+    mutate(lower = apply(boot, 1, quantile, 0.025, na.rm = TRUE),
+           upper = apply(boot, 1, quantile, 0.975, na.rm = TRUE),
+           variable = var, group = as.character(group))
+}
+
+cancel_groups = bind_rows(
+  cancel_rate_by(cancel_dev, "airline"),
+  cancel_rate_by(cancel_dev, "origin"),
+  cancel_rate_by(cancel_dev, "destination"),
+  cancel_rate_by(cancel_dev, "origin_hub")
+)
+
+cancel_groups |>
+  mutate(variable = recode(variable, airline = "Airline", origin = "Origin airport",
+                           destination = "Destination airport", origin_hub = "Origin is own hub")) |>
+  ggplot(aes(100 * rate, reorder(group, rate))) +
+  geom_pointrange(aes(xmin = 100 * lower, xmax = 100 * upper), colour = "#B91C1C") +
+  facet_wrap(~ variable, scales = "free_y", nrow = 1) +
+  labs(x = "Cancellation rate (%), 95% interval resampling days", y = NULL) +
+  theme_minimal()
+```
+
+American Airlines and the Dallas–Fort Worth and Orlando airports had the highest observed cancellation rates. The intervals are wide because cancellations are concentrated on a few days.
+
+## 2.3 Time of day, day of week and holidays
+
+```{r cancel-time, fig.width = 9, fig.height = 3.5}
+cancel_dev |>
+  mutate(slot = floor(dep_hour)) |>
+  group_by(slot) |>
+  summarise(flights = n(), rate = mean(cancelled), .groups = "drop") |>
+  ggplot(aes(slot, 100 * rate)) +
+  geom_line(colour = "#B91C1C") +
+  geom_point(aes(size = flights), colour = "#B91C1C") +
+  scale_x_continuous(breaks = seq(0, 21, 3), labels = paste0(seq(0, 21, 3), ":00")) +
+  labs(x = "Scheduled departure time (local hour)", y = "Cancellation rate (%)", size = "Flights") +
+  theme_minimal()
+
+bind_rows(
+  cancel_rate_by(cancel_dev, "weekday"),
+  cancel_rate_by(cancel_dev, "holiday_period"),
+  cancel_rate_by(cancel_dev, "month")
+) |>
+  mutate(across(c(rate, lower, upper), ~ round(100 * .x, 2))) |>
+  select(variable, group, flights, cancellations, rate, lower, upper)
+```
+
+## 2.4 Sparse groups
+
+With only about 0.6% of flights cancelled, some groups have very few cancellations. A group with no cancellations at all would make its logistic regression coefficient infinite, so we check the counts before fitting.
+
+```{r cancel-sparse}
+cancel_counts = function(var) {
+  cancel_dev |>
+    group_by(level = as.character(.data[[var]])) |>
+    summarise(flights = n(), cancellations = sum(cancelled), .groups = "drop") |>
+    mutate(variable = var, .before = 1)
+}
+
+bind_rows(lapply(c("airline", "origin", "destination", "origin_hub", "destination_hub",
+                   "weekday", "year", "holiday_period", "month"), cancel_counts)) |>
+  arrange(cancellations) |>
+  slice_head(n = 10)
+```
+
+The holiday periods have almost no cancellations in the training data (none at all in the days up to Thanksgiving), so we do not use the five holiday periods for this model. Instead we test a single indicator for any holiday period.
+
+```{r cancel-holiday-any}
+cancel_data = cancel_data |> mutate(holiday_any = holiday_period != "No")
+```
+
+# 3. Model selection (rolling cross-validation)
+
+Each candidate is a logistic regression for the probability of cancellation. We predict each test month after training on all earlier flights. Because a single disruption (such as Hurricane Milton in October 2024 or the FAA flight cuts in November 2025) can dominate a month, we use six test months: October to December 2024 and September to November 2025, and we report every month separately.
+
+For September 2025 the training data contain no 2025 flights yet, so models with a year term use the 2024 year effect for that month.
+
+We score the predicted probabilities with the log loss (lower is better) and compare it with a baseline that predicts the training cancellation rate for every flight. We also report the AUC (0.5 = no better than chance), which measures how well a model ranks flights by risk.
+
+```{r cancel-cv}
+cancel_formulas = list(
+  baseline      = cancelled ~ 1,
+  route         = cancelled ~ airline + origin + destination,
+  hub           = cancelled ~ airline + origin + destination + origin_hub + destination_hub,
+  dep_time      = cancelled ~ airline + origin + destination + origin_hub + destination_hub +
+                    dep_sin24 + dep_cos24 + dep_sin12 + dep_cos12,
+  dep_arr_time  = cancelled ~ airline + origin + destination + origin_hub + destination_hub +
+                    dep_sin24 + dep_cos24 + dep_sin12 + dep_cos12 +
+                    arr_sin24 + arr_cos24 + arr_sin12 + arr_cos12,
+  plus_weekday  = cancelled ~ airline + origin + destination + origin_hub + destination_hub +
+                    dep_sin24 + dep_cos24 + dep_sin12 + dep_cos12 + weekday,
+  plus_holiday  = cancelled ~ airline + origin + destination + origin_hub + destination_hub +
+                    dep_sin24 + dep_cos24 + dep_sin12 + dep_cos12 + holiday_any,
+  plus_year     = cancelled ~ airline + origin + destination + origin_hub + destination_hub +
+                    dep_sin24 + dep_cos24 + dep_sin12 + dep_cos12 + year,
+  all_terms     = cancelled ~ airline + origin + destination + origin_hub + destination_hub +
+                    dep_sin24 + dep_cos24 + dep_sin12 + dep_cos12 +
+                    arr_sin24 + arr_cos24 + arr_sin12 + arr_cos12 + weekday + year + holiday_any
+)
+
+cancel_folds = tibble(
+  start = as.Date(c("2024-10-01", "2024-11-01", "2024-12-01", "2025-09-01", "2025-10-01", "2025-11-01")),
+  end   = as.Date(c("2024-11-01", "2024-12-01", "2025-01-01", "2025-10-01", "2025-11-01", "2025-12-01"))
+)
+
+cancel_log_loss = function(p, y) {
+  p = pmin(pmax(p, 1e-6), 1 - 1e-6)
+  -mean(y * log(p) + (1 - y) * log(1 - p))
+}
+
+cancel_cv = bind_rows(lapply(seq_len(nrow(cancel_folds)), function(i) {
+  train = cancel_data |> filter(date < cancel_folds$start[i])
+  test  = cancel_data |> filter(date >= cancel_folds$start[i], date < cancel_folds$end[i])
+  # September 2025: no 2025 flights in the training data yet, so models with a year
+  # term use the most recent estimated year (2024) for these flights
+  test = test |> mutate(year = ifelse(year %in% train$year, year, max(train$year)))
+  bind_rows(lapply(names(cancel_formulas), function(nm) {
+    fit = glm(cancel_formulas[[nm]], family = binomial, data = train)
+    p   = predict(fit, test, type = "response")
+    tibble(test_month = format(cancel_folds$start[i], "%Y-%m"), model = nm,
+           flights = nrow(test), actual_pct = 100 * mean(test$cancelled),
+           predicted_pct = 100 * mean(p),
+           log_loss = cancel_log_loss(p, test$cancelled),
+           auc = if (nm == "baseline") 0.5 else as.numeric(auc(test$cancelled, p, quiet = TRUE)))
+  }))
+}))
+
+# log loss relative to the baseline in each month (negative = better than baseline)
+cancel_cv |>
+  group_by(test_month) |>
+  mutate(vs_baseline = log_loss - log_loss[model == "baseline"]) |>
+  ungroup() |>
+  select(test_month, model, vs_baseline) |>
+  mutate(vs_baseline = round(1000 * vs_baseline, 2)) |>
+  pivot_wider(names_from = test_month, values_from = vs_baseline)
+
+cancel_cv |>
+  mutate(period = substr(test_month, 1, 4)) |>
+  group_by(model, period) |>
+  summarise(log_loss = weighted.mean(log_loss, flights), auc = mean(auc), .groups = "drop") |>
+  pivot_wider(names_from = period, values_from = c(log_loss, auc)) |>
+  mutate(across(starts_with("log_loss"), ~ round(.x, 5)), across(starts_with("auc"), ~ round(.x, 3))) |>
+  arrange(log_loss_2025)
+```
+
+The first table shows the change in log loss relative to the baseline (× 1000; negative values are better than the baseline).
+
+## 3.1 Results
+
+No model beats the baseline in every month. In the three months without a major disruption (December 2024, September and October 2025), models with airline, airports, hubs and departure time improve on the baseline. In the two months dominated by a single disruption (Hurricane Milton in October 2024 and the FAA flight cuts in November 2025), every model is worse than the baseline, because such events cannot be foreseen from a schedule. The AUC values between 0.58 and 0.67 show that the models rank flights by risk only modestly.
+
+- Adding the scheduled arrival time changes the scores very little (`dep_arr_time` against `dep_time`). We keep both scheduled departure and arrival times, because they are required inputs of the prediction tool.
+- Year, day of week and holidays are not required inputs; we leave them out for the reasons below.
+- Day of week and the holiday indicator make several months clearly worse: their estimates are driven by the few days on which disruptions happened.
+- The year term improves 2025 but is much worse in October 2024, when the 2024 year effect is estimated from September 2024 only. In the final fit, the 2025 year effect would also be raised by the November 2025 flight cuts and would carry that event into every 2025 prediction. We therefore leave year out.
+
+## 3.2 Sensitivity check: an indicator for known disruptions
+
+A common way to handle a known event is an indicator variable. We add an indicator for the days of Hurricane Milton (October 9–10, 2024) and of the FAA-ordered flight cuts (November 7–16, 2025). When we predict, we set it to 0, because a passenger cannot know in advance whether a disruption will occur. The flight-cut days come at the end of the data, so only the Milton days enter any training fold.
+
+```{r cancel-event}
+cancel_data = cancel_data |>
+  mutate(event = as.integer(date %in% as.Date(c("2024-10-09", "2024-10-10")) |
+                              (date >= as.Date("2025-11-07") & date <= as.Date("2025-11-16"))))
+
+cancel_event_formulas = list(
+  baseline   = cancelled ~ 1,
+  dep_arr_time = cancel_formulas$dep_arr_time,
+  plus_event   = update(cancel_formulas$dep_arr_time, . ~ . + event)
+)
+
+cancel_event_cv = bind_rows(lapply(seq_len(nrow(cancel_folds)), function(i) {
+  train = cancel_data |> filter(date < cancel_folds$start[i])
+  test  = cancel_data |> filter(date >= cancel_folds$start[i], date < cancel_folds$end[i]) |>
+    mutate(event = 0L)
+  bind_rows(lapply(names(cancel_event_formulas), function(nm) {
+    f = cancel_event_formulas[[nm]]
+    if (nm == "plus_event" && length(unique(train$event)) == 1) f = cancel_formulas$dep_arr_time
+    p = predict(glm(f, family = binomial, data = train), test, type = "response")
+    tibble(test_month = format(cancel_folds$start[i], "%Y-%m"), model = nm,
+           actual_pct = 100 * mean(test$cancelled), predicted_pct = 100 * mean(p),
+           log_loss = cancel_log_loss(p, test$cancelled))
+  }))
+}))
+
+cancel_event_cv |>
+  group_by(test_month) |>
+  mutate(vs_baseline = round(1000 * (log_loss - log_loss[model == "baseline"]), 2)) |>
+  ungroup() |>
+  select(test_month, model, vs_baseline) |>
+  pivot_wider(names_from = test_month, values_from = vs_baseline)
+
+cancel_event_cv |>
+  select(test_month, model, actual_pct, predicted_pct) |>
+  mutate(predicted_pct = round(predicted_pct, 3), actual_pct = round(actual_pct, 3)) |>
+  pivot_wider(names_from = model, values_from = predicted_pct)
+```
+
+The indicator makes the predictions worse. Removing the known events from the estimates gives the risk on an ordinary day, which is lower than the average risk, because new disruptions keep occurring (for example, the model with the indicator predicts `r round(cancel_event_cv$predicted_pct[cancel_event_cv$model == "plus_event" & cancel_event_cv$test_month == "2024-12"], 2)`% for December 2024, when `r round(cancel_event_cv$actual_pct[cancel_event_cv$model == "plus_event" & cancel_event_cv$test_month == "2024-12"], 2)`% of flights were cancelled). Since the app predicts flights before anyone knows whether a disruption will happen, we keep disruption days in the data without an indicator.
+
+## 3.3 Selected model
+
+$$
+\operatorname{logit} P(\text{cancelled}) = \beta_0 + \text{airline} + \text{origin} + \text{destination}
++ \text{origin hub} + \text{destination hub} + f_d(\text{scheduled departure hour}) + f_a(\text{scheduled arrival hour}),
+$$
+
+where each $f(h) = \gamma_1 \sin(2\pi h/24) + \gamma_2 \cos(2\pi h/24) + \gamma_3 \sin(4\pi h/24) + \gamma_4 \cos(4\pi h/24)$ is a smooth daily cycle in a scheduled local hour $h$ (with separate coefficients for departure and arrival).
+
+```{r cancel-selected}
+cancel_formula = cancel_formulas$dep_arr_time
+```
+
+# 4. Checks of the selected model
+
+## 4.1 Calibration of out-of-sample predictions
+
+We combine the out-of-sample predictions from all six cross-validation months (each predicted by a model trained only on earlier flights) and group flights into ten groups of equal size by predicted probability. If the probabilities are calibrated, the observed cancellation rate in each group is close to the average prediction.
+
+```{r cancel-oos}
+cancel_oos = bind_rows(lapply(seq_len(nrow(cancel_folds)), function(i) {
+  train = cancel_data |> filter(date < cancel_folds$start[i])
+  test  = cancel_data |> filter(date >= cancel_folds$start[i], date < cancel_folds$end[i])
+  test |>
+    mutate(p = predict(glm(cancel_formula, family = binomial, data = train), test, type = "response"),
+           test_month = format(cancel_folds$start[i], "%Y-%m"))
+}))
+```
+
+```{r cancel-calibration, fig.width = 9, fig.height = 4}
+cancel_calib = cancel_oos |>
+  mutate(group = ntile(p, 10)) |>
+  group_by(group) |>
+  summarise(flights = n(), predicted = mean(p), observed = mean(cancelled),
+            # interval for the observed rate, resampling whole days
+            .groups = "drop")
+
+cancel_calib_ci = cancel_oos |>
+  mutate(group = ntile(p, 10)) |>
+  group_by(group, date) |>
+  summarise(c = sum(cancelled), n = n(), .groups = "drop")
+set.seed(628)
+cancel_days = unique(cancel_calib_ci$date)
+cancel_boot = replicate(500, {
+  d = tibble(date = sample(cancel_days, replace = TRUE))
+  d |> inner_join(cancel_calib_ci, by = "date", relationship = "many-to-many") |>
+    group_by(group) |> summarise(r = sum(c) / sum(n), .groups = "drop") |>
+    arrange(group) |> pull(r)
+})
+cancel_calib = cancel_calib |>
+  mutate(lower = apply(cancel_boot, 1, quantile, 0.025), upper = apply(cancel_boot, 1, quantile, 0.975))
+
+ggplot(cancel_calib, aes(100 * predicted, 100 * observed)) +
+  geom_abline(linetype = 2, colour = "grey50") +
+  geom_pointrange(aes(ymin = 100 * lower, ymax = 100 * upper), colour = "#B91C1C") +
+  labs(x = "Average predicted cancellation probability (%)",
+       y = "Observed cancellation rate (%)",
+       title = "Out-of-sample calibration, six test months",
+       subtitle = "Ten equal-size groups; bars: 95% intervals resampling days") +
+  theme_minimal()
+
+knitr::kable(cancel_calib |> mutate(across(c(predicted, observed, lower, upper), ~ round(100 * .x, 2))),
+             caption = "Calibration groups (percentages)")
+```
+
+## 4.2 Calibration by month and by group
+
+```{r cancel-calib-groups}
+cancel_oos |>
+  group_by(test_month) |>
+  summarise(flights = n(), predicted_pct = round(100 * mean(p), 3),
+            observed_pct = round(100 * mean(cancelled), 3), .groups = "drop")
+
+bind_rows(
+  cancel_oos |> group_by(group = airline) |> summarise(predicted = mean(p), observed = mean(cancelled), .groups = "drop") |> mutate(variable = "airline"),
+  cancel_oos |> group_by(group = origin) |> summarise(predicted = mean(p), observed = mean(cancelled), .groups = "drop") |> mutate(variable = "origin"),
+  cancel_oos |> group_by(group = cut(dep_hour, c(0, 9, 12, 15, 18, 24), right = FALSE)) |>
+    summarise(predicted = mean(p), observed = mean(cancelled), .groups = "drop") |>
+    mutate(variable = "departure time", group = as.character(group))
+) |>
+  mutate(across(c(predicted, observed), ~ round(100 * .x, 3))) |>
+  select(variable, group, predicted, observed)
+```
+
+## 4.3 Binned residuals
+
+For a logistic regression the raw residuals are 0 − p or 1 − p, so residual plots of single flights are not informative. Instead we average the residuals (observed minus predicted) within 40 groups of flights with similar predicted probability, and within groups of scheduled departure time. Most binned residuals should fall inside the approximate ±2 standard error bands if the model fits.
+
+```{r cancel-binned-residuals, fig.width = 9, fig.height = 3.6}
+cancel_binned = function(df, x, bins = 40) {
+  df |>
+    mutate(bin = ntile(.data[[x]], bins)) |>
+    group_by(bin) |>
+    summarise(x = mean(.data[[x]]), residual = mean(cancelled - p),
+              se = sqrt(mean(p * (1 - p)) / n()), .groups = "drop")
+}
+
+bind_rows(
+  cancel_binned(cancel_oos, "p") |> mutate(panel = "Predicted probability (%)", x = 100 * x),
+  cancel_binned(cancel_oos, "dep_hour") |> mutate(panel = "Scheduled departure hour")
+) |>
+  ggplot(aes(x, 100 * residual)) +
+  geom_ribbon(aes(ymin = -200 * se, ymax = 200 * se), fill = "grey85") +
+  geom_hline(yintercept = 0, colour = "grey40") +
+  geom_point(colour = "#B91C1C") +
+  facet_wrap(~ panel, scales = "free_x") +
+  labs(x = NULL, y = "Average residual (percentage points)",
+       title = "Binned residuals of out-of-sample predictions",
+       subtitle = "Grey band: +/- 2 standard errors assuming independent flights") +
+  theme_minimal()
+```
+
+The checks show two things.
+
+- **Ranking.** Groups with higher predicted probabilities generally had higher cancellation rates, so the model does order flights by risk, although weakly.
+- **Overall level.** The predictions are too low in every test month: on average `r round(100 * mean(cancel_oos$p), 2)`% predicted against `r round(100 * mean(cancel_oos$cancelled), 2)`% observed. The binned residuals are positive almost everywhere. Two reasons contribute: cancellation rates rose over the study period (`r round(100 * mean(cancel_dev$cancelled), 2)`% before December 2024 and `r round(100 * mean(cancel_data$cancelled[cancel_data$year == "2025"]), 2)`% in 2025), and the two disruption months raise the observed rate far above any schedule-based prediction. The same underprediction appears for every airline, airport and departure time (Section 4.2), so it is a shift in the overall level rather than a problem with a particular term.
+
+The final model is fitted to all flights, including 2025, which raises its overall level (Section 6). Even so, the app's probabilities should be read as approximate and probably somewhat low.
+
+## 4.4 Independence of flights
+
+Flights on the same day share weather and air-traffic conditions. We compare the usual standard errors with standard errors clustered by date, using the model fitted to all flights.
+
+```{r cancel-final-fit}
+cancel_fit = glm(cancel_formula, family = binomial, data = cancel_data)
+cancel_vcov = sandwich::vcovCL(cancel_fit, cluster = ~ date, type = "HC0")
+
+# every coefficient was estimable, and no group was separated
+stopifnot(!anyNA(coef(cancel_fit)), max(abs(coef(cancel_fit))) < 15)
+```
+
+```{r cancel-independence}
+tibble(term = names(coef(cancel_fit)),
+       se_usual = sqrt(diag(vcov(cancel_fit))),
+       se_cluster = sqrt(diag(cancel_vcov))) |>
+  filter(!grepl("_sin|_cos", term)) |>
+  mutate(ratio = round(se_cluster / se_usual, 2)) -> cancel_se_tab
+cancel_se_ratio = cancel_se_tab$ratio
+cancel_se_tab |>
+  summarise(min_ratio = min(ratio), median_ratio = median(ratio), max_ratio = max(ratio))
+```
+
+The clustered standard errors are up to `r round(max(cancel_se_ratio), 1)` times the usual ones (median `r round(median(cancel_se_ratio), 2)`), so treating flights as independent would make the confidence intervals too narrow. All confidence intervals below use the clustered standard errors.
+
+# 5. Comparison with boosted trees (XGBoost)
+
+We also built a boosted-tree (XGBoost) model for cancellation (`c_xgboost.Rmd`). It used many calendar features (year, month, day of month, day of year, holiday name and offset), route, distance and scheduled times. Cancelled flights were weighted about 244 times in training, and the number of trees (796) was chosen by random 5-fold cross-validation. On a forward check (September 24 to November 30, 2025) it had an AUC of 0.635, but its outputs were not probabilities on the right scale: its average prediction on regular days was about 13%, against about 1% observed.
+
+To compare the two approaches fairly, we refit XGBoost with the same features and tuning parameters on exactly the same six rolling test months as the logistic regression, and score it with the same log loss. We try three versions:
+
+- **weighted**: the original setting (cancelled flights weighted by the ratio of non-cancelled to cancelled flights, 800 trees);
+- **unweighted**: no weight, so the outputs are probabilities (200 trees);
+- **unweighted, no date features**: as above, without year, month, day of month and day of year, which let trees memorize specific disruption days.
+
+```{r cancel-xgb-features}
+library(xgboost)
+
+# features of the XGBoost model (holiday windows: Labor Day, Thanksgiving +/- 3 days, Christmas +/- 7 days)
+cancel_holidays = bind_rows(lapply(2022:2026, function(y) tibble(
+  holiday_name = c("Labor Day", "Thanksgiving", "Christmas"),
+  holiday_date = c(lubridate::make_date(y, 9, 1) + (1 - lubridate::wday(lubridate::make_date(y, 9, 1), week_start = 1)) %% 7,
+                   lubridate::make_date(y, 11, 1) + (4 - lubridate::wday(lubridate::make_date(y, 11, 1), week_start = 1)) %% 7 + 21,
+                   lubridate::make_date(y, 12, 25)),
+  window = c(0L, 3L, 7L))))
+
+cancel_hol_days = bind_rows(lapply(sort(unique(cancel_data$date)), function(d) {
+  delta = as.integer(d - cancel_holidays$holiday_date)
+  ix = which(abs(delta) <= cancel_holidays$window)
+  if (!length(ix)) return(tibble(date = d, holiday_name = "No", holiday_offset = 99L))
+  j = ix[which.min(abs(delta[ix]))]
+  tibble(date = d, holiday_name = cancel_holidays$holiday_name[j], holiday_offset = delta[j])
+}))
+
+cancel_minutes = function(hhmm) (hhmm %/% 100) * 60 + hhmm %% 100
+
+cancel_xgb_x = cancel_data |>
+  left_join(cancel_hol_days, by = "date") |>
+  transmute(airline = factor(airline), origin = factor(origin), destination = factor(destination),
+            route = factor(paste(origin, destination, sep = "-")),
+            year = as.integer(year), month = lubridate::month(date), day_of_month = lubridate::day(date),
+            weekday, day_of_year_sin = sin(2 * pi * lubridate::yday(date) / 365.25),
+            day_of_year_cos = cos(2 * pi * lubridate::yday(date) / 365.25),
+            dep_minutes = cancel_minutes(scheduled_departure_time),
+            arr_minutes = cancel_minutes(scheduled_arrival_time),
+            dep_hour_sin = sin(2 * pi * dep_minutes / 1440), dep_hour_cos = cos(2 * pi * dep_minutes / 1440),
+            duration = as.numeric(scheduled_duration), distance = as.numeric(distance),
+            origin_hub = as.integer(origin_hub), destination_hub = as.integer(destination_hub),
+            holiday_name = factor(holiday_name, levels = c("No", "Labor Day", "Thanksgiving", "Christmas")),
+            holiday_offset, is_holiday = as.integer(holiday_name != "No"),
+            holiday_before = as.integer(holiday_offset < 0 & holiday_name != "No"),
+            holiday_after  = as.integer(holiday_offset > 0 & holiday_name != "No"))
+
+cancel_X = model.matrix(~ . - 1, data = cancel_xgb_x)
+cancel_no_date = !grepl("^(year|month|day_of_month|day_of_year)", colnames(cancel_X))
+dim(cancel_X)
+```
+
+```{r cancel-xgb-cv}
+cancel_xgb_params = function(weight) list(
+  objective = "binary:logistic", eval_metric = "logloss", scale_pos_weight = weight,
+  max_depth = 5, eta = 0.03, subsample = 0.8, colsample_bytree = 0.8, min_child_weight = 10,
+  gamma = 0.5, lambda = 2, alpha = 0.1, tree_method = "hist")
+
+cancel_xgb_versions = list(
+  xgb_weighted          = list(weighted = TRUE,  trees = 800, cols = rep(TRUE, ncol(cancel_X))),
+  xgb_unweighted        = list(weighted = FALSE, trees = 200, cols = rep(TRUE, ncol(cancel_X))),
+  xgb_unweighted_nodate = list(weighted = FALSE, trees = 200, cols = cancel_no_date)
+)
+
+cancel_xgb_cv = bind_rows(lapply(seq_len(nrow(cancel_folds)), function(i) {
+  tr = cancel_data$date < cancel_folds$start[i]
+  te = cancel_data$date >= cancel_folds$start[i] & cancel_data$date < cancel_folds$end[i]
+  y  = cancel_data$cancelled
+  bind_rows(lapply(names(cancel_xgb_versions), function(nm) {
+    v = cancel_xgb_versions[[nm]]
+    w = if (v$weighted) sum(y[tr] == 0) / sum(y[tr] == 1) else 1
+    set.seed(628)
+    fit = xgb.train(cancel_xgb_params(w), xgb.DMatrix(cancel_X[tr, v$cols], label = y[tr]),
+                    nrounds = v$trees, verbose = 0)
+    p = predict(fit, xgb.DMatrix(cancel_X[te, v$cols]))
+    tibble(test_month = format(cancel_folds$start[i], "%Y-%m"), model = nm,
+           flights = sum(te), actual_pct = 100 * mean(y[te]), predicted_pct = 100 * mean(p),
+           log_loss = cancel_log_loss(p, y[te]),
+           auc = as.numeric(auc(y[te], p, quiet = TRUE)))
+  }))
+}))
+```
+
+```{r cancel-xgb-compare}
+cancel_compare = bind_rows(
+  cancel_cv |> filter(model %in% c("baseline", "dep_arr_time")) |>
+    mutate(model = recode(model, dep_arr_time = "logistic (selected)")),
+  cancel_xgb_cv
+)
+
+# log loss relative to the baseline (x 1000; negative = better than the baseline)
+cancel_compare |>
+  group_by(test_month) |>
+  mutate(vs_baseline = round(1000 * (log_loss - log_loss[model == "baseline"]), 2)) |>
+  ungroup() |>
+  select(test_month, model, vs_baseline) |>
+  pivot_wider(names_from = test_month, values_from = vs_baseline)
+
+# average predicted cancellation probability (%) and the observed rate
+cancel_compare |>
+  select(test_month, model, actual_pct, predicted_pct) |>
+  mutate(across(c(actual_pct, predicted_pct), ~ round(.x, 2))) |>
+  pivot_wider(names_from = model, values_from = predicted_pct) |>
+  as.data.frame()
+
+cancel_compare |>
+  mutate(period = substr(test_month, 1, 4)) |>
+  group_by(model, period) |>
+  summarise(log_loss = weighted.mean(log_loss, flights), auc = mean(auc), .groups = "drop") |>
+  pivot_wider(names_from = period, values_from = c(log_loss, auc)) |>
+  mutate(across(starts_with("log_loss"), ~ round(.x, 5)), across(starts_with("auc"), ~ round(.x, 3)))
+```
+
+**Choice of model.** Over both periods, the logistic regression has the lowest log loss of the fitted models (last table), and among the fitted models it is best in four of the six months; the version without date features is about equally good in October 2025, and the unweighted version is best in November 2025. Every XGBoost version is worse than the simple baseline in most months. The AUCs are similar (about 0.56 to 0.67), so the boosted trees do not rank flights better. The weighted version predicts average cancellation probabilities between about 1% and 17%, far above the observed rates of 0.5% to 2%. Without the weight, the version with date features predicts erratically from month to month, because the trees memorize the few disruption days in the training data; removing the date features helps, but it is still not better than the logistic regression. We therefore use the logistic regression: it predicts at least as well, gives probabilities on the right scale, gives confidence intervals, and has coefficients that can be interpreted term by term.
+
+# 6. Final fit
+
+The final model is fitted to all flights (Section 4.4). For the app we save only what prediction needs: no data.
+
+```{r cancel-save}
+cancel_terms = delete.response(terms(cancel_fit))
+environment(cancel_terms) = baseenv()
+
+cancellation_models = list(
+  terms      = cancel_terms,
+  xlevels    = cancel_fit$xlevels,
+  contrasts  = cancel_fit$contrasts,
+  coef_prob  = coef(cancel_fit),
+  vcov_prob  = cancel_vcov,
+  data_dates = range(cancel_data$date)
+)
+saveRDS(cancellation_models, "models/cancellation_models.rds")
+
+# probability of cancellation with a 95% confidence interval
+predict_cancellation = function(mod, newdata) {
+  mf  = model.frame(mod$terms, newdata, xlev = mod$xlevels)
+  X   = model.matrix(mod$terms, mf, contrasts.arg = mod$contrasts)
+  eta = drop(X %*% mod$coef_prob)
+  se  = sqrt(rowSums((X %*% mod$vcov_prob) * X))
+  tibble(p_cancel = plogis(eta),
+         p_low    = plogis(eta - qnorm(0.975) * se),
+         p_high   = plogis(eta + qnorm(0.975) * se))
+}
+
+# check: the saved object reproduces the fitted model
+stopifnot(isTRUE(all.equal(
+  unname(predict_cancellation(readRDS("models/cancellation_models.rds"), cancel_data[1:500, ])$p_cancel),
+  unname(predict(cancel_fit, cancel_data[1:500, ], type = "response")))))
+```
+
+# 7. Parameter estimates of the final model
+
+Because cancellations are rare, an odds ratio is close to a ratio of cancellation probabilities: an odds ratio of 2 means that the flight is about twice as likely to be cancelled, holding the other terms fixed. The reference levels are American Airlines (AA), Atlanta (ATL) as origin and destination, and an airport that is not a hub of the airline.
+
+```{r cancel-coef}
+cancel_term_label = function(term) {
+  term |>
+    sub("^airline", "airline: ", x = _) |>
+    sub("^origin([A-Z]{3})$", "origin: \\1", x = _) |>
+    sub("^destination([A-Z]{3})$", "destination: \\1", x = _) |>
+    sub("^origin_hubTRUE$", "origin is own hub", x = _) |>
+    sub("^destination_hubTRUE$", "destination is own hub", x = _)
+}
+
+cancel_or = function(term) unname(exp(coef(cancel_fit)[term]))
+cancel_or_ci = function(term) {
+  b = coef(cancel_fit)[term]; se = sqrt(cancel_vcov[term, term])
+  sprintf("%.2f, 95%% CI %.2f to %.2f", exp(b), exp(b - qnorm(0.975) * se), exp(b + qnorm(0.975) * se))
+}
+
+cancel_coef_tab = tibble(term = names(coef(cancel_fit)), estimate = coef(cancel_fit),
+                         se = sqrt(diag(cancel_vcov))) |>
+  filter(term != "(Intercept)", !grepl("_sin|_cos", term)) |>
+  mutate(label = cancel_term_label(term),
+         odds_ratio = exp(estimate),
+         lower = exp(estimate - qnorm(0.975) * se),
+         upper = exp(estimate + qnorm(0.975) * se))
+
+knitr::kable(cancel_coef_tab |> select(label, estimate, se, odds_ratio, lower, upper),
+             digits = 2, caption = "Odds ratios with 95% confidence intervals (standard errors clustered by date)")
+```
+
+```{r cancel-coef-plot, fig.width = 8, fig.height = 5.5}
+ggplot(cancel_coef_tab, aes(odds_ratio, reorder(label, odds_ratio))) +
+  geom_vline(xintercept = 1, colour = "grey40") +
+  geom_pointrange(aes(xmin = lower, xmax = upper), colour = "#B91C1C") +
+  scale_x_log10() +
+  labs(x = "Odds ratio (log scale), 95% confidence interval", y = NULL,
+       title = "Adjusted associations with cancellation") +
+  theme_minimal()
+```
+
+**Interpretation, term by term** (each comparison holds the other terms fixed):
+
+- **Airline.** Delta flights had about `r round(100 * (1 - cancel_or("airlineDL")))`% lower odds of cancellation than American flights (odds ratio `r cancel_or_ci("airlineDL")`). United flights had about `r round(100 * (1 - cancel_or("airlineUA")))`% lower odds than American, but the interval includes 1 (`r cancel_or_ci("airlineUA")`), so the data are consistent with no difference.
+- **Origin and destination airports.** Flights departing from Dallas–Fort Worth or Orlando were about `r round(cancel_or("originDFW"), 1)` and `r round(cancel_or("originMCO"), 1)` times as likely to be cancelled as flights from Atlanta (`r cancel_or_ci("originDFW")` and `r cancel_or_ci("originMCO")`). The same two airports stand out as destinations (`r cancel_or_ci("destinationDFW")` and `r cancel_or_ci("destinationMCO")`). For the other airports, the intervals include 1. Orlando's estimate is driven largely by the Hurricane Milton days in October 2024 (Section 2.1).
+- **Hubs.** Departing from or arriving at the airline's own hub was not clearly associated with cancellation (`r cancel_or_ci("origin_hubTRUE")` and `r cancel_or_ci("destination_hubTRUE")`).
+- **Intercept.** The intercept is the log odds for an American Airlines flight from Atlanta to Atlanta with all time terms equal to 0, which is not a real flight, so it is not interpreted on its own.
+
+These are associations, not causal effects: for example, an airport's estimate combines its weather, congestion and the airlines that operate there.
+
+The eight sine and cosine terms describe two smooth daily cycles (departure and arrival time) and are interpreted together through the curve below, for a reference flight (American Airlines, Dallas–Fort Worth to Los Angeles, both hubs of the airline). The scheduled arrival time moves with the departure time by the usual local-clock difference on this route.
+
+```{r cancel-time-curve, fig.width = 7, fig.height = 3.5}
+# usual difference between scheduled local arrival and departure hours on this route
+cancel_offset = cancel_data |>
+  filter(airline == "AA", origin == "DFW", destination == "LAX") |>
+  summarise(offset = median((arr_hour - dep_hour) %% 24)) |>
+  pull(offset)
+
+cancel_curve = tibble(airline = "AA", origin = "DFW", destination = "LAX",
+                      origin_hub = TRUE, destination_hub = TRUE,
+                      dep_hour = seq(5, 23, by = 0.25)) |>
+  mutate(arr_hour = (dep_hour + cancel_offset) %% 24,
+         dep_sin24 = sin(2 * pi * dep_hour / 24), dep_cos24 = cos(2 * pi * dep_hour / 24),
+         dep_sin12 = sin(4 * pi * dep_hour / 24), dep_cos12 = cos(4 * pi * dep_hour / 24),
+         arr_sin24 = sin(2 * pi * arr_hour / 24), arr_cos24 = cos(2 * pi * arr_hour / 24),
+         arr_sin12 = sin(4 * pi * arr_hour / 24), arr_cos12 = cos(4 * pi * arr_hour / 24))
+cancel_curve = bind_cols(cancel_curve, predict_cancellation(cancellation_models, cancel_curve))
+
+ggplot(cancel_curve, aes(dep_hour, 100 * p_cancel)) +
+  geom_ribbon(aes(ymin = 100 * p_low, ymax = 100 * p_high), fill = "#B91C1C", alpha = 0.2) +
+  geom_line(colour = "#B91C1C", linewidth = 1) +
+  scale_x_continuous(breaks = seq(6, 21, 3), labels = paste0(seq(6, 21, 3), ":00")) +
+  labs(x = "Scheduled departure time (local hour)", y = "Cancellation probability (%)",
+       title = "Predicted cancellation probability by departure time",
+       subtitle = "AA, DFW to LAX; band: 95% confidence interval") +
+  theme_minimal()
+
+cancel_curve |>
+  filter(dep_hour %in% c(6, 9, 12, 15, 18, 21)) |>
+  mutate(across(starts_with("p_"), ~ round(100 * .x, 2))) |>
+  select(dep_hour, p_cancel, p_low, p_high)
+```
+
+For this flight, the predicted cancellation probability is about `r round(100 * cancel_curve$p_cancel[cancel_curve$dep_hour == 9], 2)`% for a 9:00 departure and `r round(100 * cancel_curve$p_cancel[cancel_curve$dep_hour == 21], 2)`% for a 21:00 departure: evening flights are roughly twice as likely to be cancelled, though the confidence band is wide. One plausible reason is that disruptions build up during the day, so later flights are more exposed to them.
