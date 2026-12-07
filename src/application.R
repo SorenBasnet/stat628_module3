@@ -450,7 +450,7 @@ info_icon <- function(text) {
       HTML("&#9432;"),
       style = paste(
         "cursor: help;",
-        "color: #2463A6;",
+        "color: #3F7CAC;",
         "font-size: 0.8em;",
         "margin-left: 4px;"
       )
@@ -467,7 +467,7 @@ interval_plot <- function(pred, label) {
     geom_vline(
       xintercept = 15,
       linetype = 2,
-      colour = "#C0392B"
+      colour = "#A9714B"
     ) +
     annotate(
       "text",
@@ -483,30 +483,30 @@ interval_plot <- function(pred, label) {
       x = 15,
       y = 1.62,
       label = "15 min late",
-      colour = "#C0392B",
+      colour = "#A9714B",
       hjust = -0.05,
       size = 3.8
     ) +
     geom_segment(
       aes(x = q05, xend = q95, y = 1, yend = 1),
       linewidth = 9,
-      colour = "#9DBBE0",
+      colour = "#91E5F6",
       lineend = "round"
     ) +
     geom_point(
       aes(x = q05, y = 1),
       size = 3,
-      colour = "#2463A6"
+      colour = "#3F7CAC"
     ) +
     geom_point(
       aes(x = q95, y = 1),
       size = 3,
-      colour = "#2463A6"
+      colour = "#3F7CAC"
     ) +
     geom_point(
       aes(x = q50, y = 1),
       size = 6,
-      colour = "#183153"
+      colour = "#214E34"
     ) +
     annotate(
       "label",
@@ -518,7 +518,7 @@ interval_plot <- function(pred, label) {
       ),
       size = 4.2,
       fontface = "bold",
-      colour = "#183153",
+      colour = "#214E34",
       label.size = 0
     ) +
     annotate(
@@ -527,7 +527,7 @@ interval_plot <- function(pred, label) {
       y = 0.66,
       label = minutes_words(pred$q05),
       size = 3.9,
-      colour = "#2463A6"
+      colour = "#3F7CAC"
     ) +
     annotate(
       "text",
@@ -535,7 +535,7 @@ interval_plot <- function(pred, label) {
       y = 0.66,
       label = minutes_words(pred$q95),
       size = 3.9,
-      colour = "#2463A6"
+      colour = "#3F7CAC"
     ) +
     scale_x_continuous(
       expand = expansion(mult = 0.08)
@@ -650,7 +650,7 @@ interval_plotly <- function(pred, label) {
     yref = "y",
     layer = "below",
     line = list(
-      color = "#9DBBE0",
+      color = "#91E5F6",
       width = 18
     )
   )
@@ -665,8 +665,8 @@ interval_plotly <- function(pred, label) {
       ),
       hoverlabel = list(
         bgcolor = "white",
-        bordercolor = "#9DBBE0",
-        font = list(color = "#183153")
+        bordercolor = "#91E5F6",
+        font = list(color = "#214E34")
       ),
       hoverinfo = "text",
       text = paste0(
@@ -680,14 +680,14 @@ interval_plotly <- function(pred, label) {
       marker = list(
         size = c(11, 20, 11),
         color = c(
-          "#2463A6",
-          "#183153",
-          "#2463A6"
+          "#3F7CAC",
+          "#214E34",
+          "#3F7CAC"
         ),
         line = list(width = 0)
       ),
       hoverlabel = list(
-        bgcolor = "#183153",
+        bgcolor = "#214E34",
         font = list(color = "white")
       ),
       hoverinfo = "text",
@@ -697,7 +697,7 @@ interval_plotly <- function(pred, label) {
       shapes = list(
         bar,
         vline(0, "grey", "solid"),
-        vline(15, "#C0392B", "dash")
+        vline(15, "#A9714B", "dash")
       ),
       annotations = list(
         note(
@@ -709,7 +709,7 @@ interval_plotly <- function(pred, label) {
         note(
           15, 1.62,
           " 15 min late",
-          "#C0392B",
+          "#A9714B",
           xanchor = "left"
         ),
         c(
@@ -720,7 +720,7 @@ interval_plotly <- function(pred, label) {
               "Estimated:",
               minutes_words(pred$q50)
             ),
-            "#183153",
+            "#214E34",
             size = 15,
             bold = TRUE
           ),
@@ -730,13 +730,13 @@ interval_plotly <- function(pred, label) {
           pred$q05,
           0.66,
           minutes_words(pred$q05),
-          "#2463A6"
+          "#3F7CAC"
         ),
         note(
           pred$q95,
           0.66,
           minutes_words(pred$q95),
-          "#2463A6"
+          "#3F7CAC"
         )
       ),
       xaxis = list(
@@ -964,18 +964,19 @@ time_of_day_plotly <- function(pred, selected_hour) {
     add_trace(
       y = ~I(100 * arr_p_on_time),
       type = "scatter", mode = "lines+markers", name = "On-time arrival",
-      line = list(color = "#2463A6", width = 3, shape = "spline"),
-      fill = "tozeroy", fillcolor = "rgba(36, 99, 166, 0.12)",
+      line = list(color = "#3F7CAC", width = 3.5, shape = "spline"),
+      fill = "tozeroy", fillcolor = "rgba(145, 229, 246, 0.28)",
       text = hover, hoverinfo = "text"
     ) |>
     add_markers(
       x = selected_row$hour, y = 100 * selected_row$arr_p_on_time,
-      name = "Your flight", marker = list(size = 13, color = "#183153", symbol = "diamond"),
+      name = "Your flight", marker = list(size = 13, color = "#A9714B", symbol = "diamond"),
       text = hover[selected_row$hour + 1], hoverinfo = "text"
     ) |>
     add_markers(
       x = best_row$hour, y = 100 * best_row$arr_p_on_time,
-      name = "Best window", marker = list(size = 14, color = "#15803D", symbol = "star"),
+      name = "Best window", marker = list(size = 14, color = "#214E34", symbol = "star",
+                                           line = list(color = "#F7EE7F", width = 2)),
       text = hover[best_row$hour + 1], hoverinfo = "text"
     ) |>
     layout(
@@ -988,13 +989,14 @@ time_of_day_plotly <- function(pred, selected_hour) {
       shapes = list(list(
         type = "line", x0 = selected_hour, x1 = selected_hour,
         y0 = 0, y1 = 1, yref = "paper",
-        line = list(color = "#183153", dash = "dash", width = 1.5)
+        line = list(color = "#A9714B", dash = "dash", width = 1.5)
       )),
       annotations = list(
         list(x = selected_hour, y = 1, yref = "paper", text = "Your flight", showarrow = FALSE,
-             yanchor = "bottom", font = list(color = "#183153")),
+             yanchor = "bottom", font = list(color = "#A9714B")),
         list(x = best_row$hour, y = 100 * best_row$arr_p_on_time, text = "Best window",
-             showarrow = TRUE, arrowhead = 2, ax = 0, ay = -35, font = list(color = "#15803D"))
+             showarrow = TRUE, arrowhead = 2, ax = 0, ay = -35,
+             bgcolor = "#F7EE7F", font = list(color = "#214E34"))
       ),
       hovermode = "closest", showlegend = FALSE,
       margin = list(t = 35, b = 55, l = 55, r = 20)
@@ -1020,13 +1022,13 @@ cancel_plotly <- function(pred, average) {
 
   shapes <- list(list(
     type = "line", x0 = lo, x1 = hi, y0 = 1, y1 = 1, yref = "y", layer = "below",
-    line = list(color = "#F5B7B1", width = 18)
+    line = list(color = "rgba(169, 113, 75, 0.35)", width = 18)
   ))
   notes <- list(
     list(x = p, y = 1.33, text = paste0("<b>Estimated: ", fmt(p), "</b>"), showarrow = FALSE,
-         font = list(color = "#7F1D1D", size = 15), bgcolor = "white"),
-    list(x = lo, y = 0.66, text = fmt(lo), showarrow = FALSE, font = list(color = "#B91C1C", size = 13)),
-    list(x = hi, y = 0.66, text = fmt(hi), showarrow = FALSE, font = list(color = "#B91C1C", size = 13))
+         font = list(color = "#7C4422", size = 15), bgcolor = "white"),
+    list(x = lo, y = 0.66, text = fmt(lo), showarrow = FALSE, font = list(color = "#A9714B", size = 13)),
+    list(x = hi, y = 0.66, text = fmt(hi), showarrow = FALSE, font = list(color = "#A9714B", size = 13))
   )
   if (is.finite(avg)) {
     shapes <- c(shapes, list(list(
@@ -1043,14 +1045,14 @@ cancel_plotly <- function(pred, average) {
     add_markers(
       x = grid, y = rep(1, length(grid)),
       marker = list(size = 14, opacity = 0),
-      hoverlabel = list(bgcolor = "white", bordercolor = "#F5B7B1", font = list(color = "#7F1D1D")),
+      hoverlabel = list(bgcolor = "white", bordercolor = "#A9714B", font = list(color = "#7C4422")),
       hoverinfo = "text",
       text = "Within the 95% confidence interval<br>for this flight's cancellation chance"
     ) |>
     add_markers(
       x = c(lo, p, hi), y = c(1, 1, 1),
-      marker = list(size = c(11, 20, 11), color = c("#B91C1C", "#7F1D1D", "#B91C1C"), line = list(width = 0)),
-      hoverlabel = list(bgcolor = "#7F1D1D", font = list(color = "white")),
+      marker = list(size = c(11, 20, 11), color = c("#A9714B", "#7C4422", "#A9714B"), line = list(width = 0)),
+      hoverlabel = list(bgcolor = "#7C4422", font = list(color = "white")),
       hoverinfo = "text",
       text = c(
         sprintf("<b>%s</b><br>Lower end of the 95%% confidence interval", fmt(lo)),
@@ -1062,7 +1064,7 @@ cancel_plotly <- function(pred, average) {
       shapes = shapes,
       annotations = notes,
       xaxis = list(
-        title = "Chance of cancellation (%). Red bar: 95% confidence interval; dashed line: average of all flights",
+        title = "Chance of cancellation (%). Soil bar: 95% confidence interval; dashed line: average of all flights",
         range = c(0, x_max), ticksuffix = "%", zeroline = FALSE, showgrid = FALSE
       ),
       yaxis = list(visible = FALSE, range = c(0.5, 1.7), fixedrange = TRUE),
@@ -1080,32 +1082,32 @@ taxi_interval_plotly <- function(pred_out, pred_in, origin, destination,
   
   bars <- list(
     list(type = "line", x0 = pred_out$q05, x1 = pred_out$q95, y0 = 2, y1 = 2, yref = "y",
-         layer = "below", line = list(color = "#9DBBE0", width = 18)),
+         layer = "below", line = list(color = "#91E5F6", width = 18)),
     list(type = "line", x0 = pred_in$q05, x1 = pred_in$q95, y0 = 1, y1 = 1, yref = "y",
-         layer = "below", line = list(color = "#9DBBE0", width = 18)),
+         layer = "below", line = list(color = "#91E5F6", width = 18)),
     list(type = "line", x0 = 30, x1 = 30, y0 = 1.62, y1 = 2.42, yref = "y",
-         line = list(color = "#C0392B", dash = "dash", width = 1.4)),
+         line = list(color = "#A9714B", dash = "dash", width = 1.4)),
     list(type = "line", x0 = 20, x1 = 20, y0 = 0.62, y1 = 1.42, yref = "y",
-         line = list(color = "#C0392B", dash = "dash", width = 1.4))
+         line = list(color = "#A9714B", dash = "dash", width = 1.4))
   )
   
   notes <- list(
     list(x = pred_out$q50, y = 2.33, text = sprintf("<b>Estimated: %.1f min</b>", pred_out$q50),
-         showarrow = FALSE, font = list(color = "#183153", size = 14), bgcolor = "white"),
+         showarrow = FALSE, font = list(color = "#214E34", size = 14), bgcolor = "white"),
     list(x = pred_out$q05, y = 1.68, text = sprintf("%.0f min", round(pred_out$q05)),
-         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
+         showarrow = FALSE, font = list(color = "#3F7CAC", size = 12)),
     list(x = pred_out$q95, y = 1.68, text = sprintf("%.0f min", round(pred_out$q95)),
-         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
+         showarrow = FALSE, font = list(color = "#3F7CAC", size = 12)),
     list(x = 30, y = 2.45, text = " 30 min (long taxi-out)",
-         showarrow = FALSE, xanchor = "left", font = list(color = "#C0392B", size = 11)),
+         showarrow = FALSE, xanchor = "left", font = list(color = "#A9714B", size = 11)),
     list(x = pred_in$q50, y = 1.33, text = sprintf("<b>Estimated: %.1f min</b>", pred_in$q50),
-         showarrow = FALSE, font = list(color = "#183153", size = 14), bgcolor = "white"),
+         showarrow = FALSE, font = list(color = "#214E34", size = 14), bgcolor = "white"),
     list(x = pred_in$q05, y = 0.68, text = sprintf("%.0f min", round(pred_in$q05)),
-         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
+         showarrow = FALSE, font = list(color = "#3F7CAC", size = 12)),
     list(x = pred_in$q95, y = 0.68, text = sprintf("%.0f min", round(pred_in$q95)),
-         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
+         showarrow = FALSE, font = list(color = "#3F7CAC", size = 12)),
     list(x = 20, y = 1.45, text = " 20 min (long taxi-in)",
-         showarrow = FALSE, xanchor = "left", font = list(color = "#C0392B", size = 11))
+         showarrow = FALSE, xanchor = "left", font = list(color = "#A9714B", size = 11))
   )
   
   plot_ly() |>
@@ -1113,8 +1115,8 @@ taxi_interval_plotly <- function(pred_out, pred_in, origin, destination,
       x = c(pred_out$q05, pred_out$q50, pred_out$q95, pred_in$q05, pred_in$q50, pred_in$q95),
       y = c(2, 2, 2, 1, 1, 1),
       marker = list(size = c(11, 19, 11, 11, 19, 11),
-                    color = c("#2463A6", "#183153", "#2463A6", "#2463A6", "#183153", "#2463A6")),
-      hoverlabel = list(bgcolor = "#183153", font = list(color = "white")),
+                    color = c("#3F7CAC", "#214E34", "#3F7CAC", "#3F7CAC", "#214E34", "#3F7CAC")),
+      hoverlabel = list(bgcolor = "#214E34", font = list(color = "white")),
       hoverinfo = "text",
       text = c(
         sprintf("<b>%.1f min</b><br>5th percentile at %s", pred_out$q05, origin),
@@ -1127,9 +1129,9 @@ taxi_interval_plotly <- function(pred_out, pred_in, origin, destination,
     ) |>
     add_markers(
       x = c(apt_med_out, apt_med_in), y = c(2, 1),
-      marker = list(symbol = "diamond", size = 11, color = "#D97706",
+      marker = list(symbol = "diamond", size = 11, color = "#A9714B",
                     line = list(color = "white", width = 1.5)),
-      hoverlabel = list(bgcolor = "#92400E", font = list(color = "white")),
+      hoverlabel = list(bgcolor = "#7C4422", font = list(color = "white")),
       hoverinfo = "text",
       text = c(
         sprintf("<b>%s airport median: %.0f min</b>", origin, apt_med_out),
@@ -1155,7 +1157,7 @@ taxi_delay_bar_plotly <- function(df_sum, group_col, rate_col, active_bin,
                                   title_text, x_label, y_label, base_color) {
   groups <- as.character(df_sum[[group_col]])
   rates  <- df_sum[[rate_col]]
-  colors <- ifelse(groups == active_bin, "#B91C1C", base_color)
+  colors <- ifelse(groups == active_bin, "#F7EE7F", base_color)
   
   plot_ly(
     x = factor(groups, levels = groups), y = rates, type = "bar",
@@ -1167,7 +1169,7 @@ taxi_delay_bar_plotly <- function(df_sum, group_col, rate_col, active_bin,
                         ifelse(groups == active_bin, "<br><i>(Your flight's predicted bracket)</i>", ""))
   ) |>
     layout(
-      title = list(text = paste0("<b>", title_text, "</b>"), font = list(size = 13, color = "#183153")),
+      title = list(text = paste0("<b>", title_text, "</b>"), font = list(size = 13, color = "#214E34")),
       xaxis = list(title = x_label, showgrid = FALSE),
       yaxis = list(title = y_label, range = c(0, max(rates, na.rm = TRUE) * 1.18), gridcolor = "#f1f5f9"),
       showlegend = FALSE, margin = list(t = 40, b = 45, l = 45, r = 15)
@@ -1180,119 +1182,35 @@ taxi_delay_bar_plotly <- function(df_sum, group_col, rate_col, active_bin,
 
 
 app_css <- "
-.big-number { font-size: 3rem; font-weight: 700; color: #2463A6; line-height: 1.1; margin: 4px 0 6px; }
-.big-text { font-size: 2.1rem; font-weight: 700; color: #183153; line-height: 1.15; margin: 4px 0 6px; }
-.small-muted { color: #64748b; font-size: 14px; margin-bottom: 4px; }
-.caution-text { color: #B45309; margin-top: 10px; margin-bottom: 0; }
-.headline-right { border-left: 1px solid #e2e8f0; padding-left: 24px; }
-.flight-title { font-size: 1.5rem; font-weight: 700; color: #183153; margin: 0; }
-.flight-sub { color: #64748b; font-size: 1rem; margin: 2px 0 0; }
-.holiday-badge { display: inline-block; background: #FEF3C7; color: #92400E; border-radius: 6px;
-                 padding: 2px 10px; font-size: 13px; font-weight: 600; margin-left: 10px; vertical-align: middle; }
-.input-error { color: #B91C1C; font-size: 13px; margin-top: -8px; margin-bottom: 8px; }
-.app-title { font-weight: 700; color: #183153; margin: 0; }
-.app-subtitle { color: #64748b; margin: 0; font-size: 15px; }
-.bslib-sidebar-layout > .sidebar { background: #ffffff; }
-.nav-underline .nav-link { color: #475569; }
-.nav-underline .nav-link.active { color: #2463A6; font-weight: 600; }
-.navbar, .bslib-page-title { padding-left: 16px; background-color: #ffffff !important; border-bottom: 1px solid #e2e8f0; }
-.bslib-page-title .app-subtitle { color: #64748b !important; }
-.bslib-page-title .app-title { color: #183153 !important; }
-.risk-pill-low { display: inline-block; background: #DCFCE7; color: #166534; border-radius: 6px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
-.risk-pill-mod { display: inline-block; background: #FEF3C7; color: #92400E; border-radius: 6px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
-.risk-pill-high { display: inline-block; background: #FEE2E2; color: #991B1B; border-radius: 6px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
-.taxi-banner { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 10px; padding: 14px 18px; margin-bottom: 16px; }
+body { background: #F4F9FC; color: #162A22; }
+.big-number { font-size: 3rem; font-weight: 800; color: #3F7CAC; line-height: 1.1; margin: 4px 0 6px; font-variant-numeric: tabular-nums; }
+.big-text { font-size: 2.1rem; font-weight: 700; color: #214E34; line-height: 1.15; margin: 4px 0 6px; font-variant-numeric: tabular-nums; }
+.small-muted { color: #526B7A; font-size: 14px; margin-bottom: 4px; }
+.caution-text { color: #A9714B; font-weight: 600; margin-top: 10px; margin-bottom: 0; }
+.headline-right { border-left: 1px solid #A9714B; padding-left: 24px; }
+.flight-title { font-size: 1.55rem; font-weight: 800; color: #214E34; margin: 0; }
+.flight-sub { color: #526B7A; font-size: 1rem; margin: 2px 0 0; }
+.holiday-badge { display: inline-block; background: #F7EE7F; color: #214E34; border: 1px solid #E5D95C; border-radius: 8px; padding: 3px 10px; font-size: 13px; font-weight: 700; margin-left: 10px; vertical-align: middle; }
+.input-error { color: #A9714B; font-size: 13px; margin-top: -8px; margin-bottom: 8px; }
+.app-title { font-weight: 800; color: #214E34; letter-spacing: -0.02em; margin: 0; }
+.app-subtitle { color: #3F7CAC; font-weight: 500; margin: 0; font-size: 15px; }
+.bslib-sidebar-layout > .sidebar { background: #FFFFFF; }
+.nav-underline .nav-link { color: #526B7A; border-radius: 8px 8px 0 0; }
+.nav-underline .nav-link:hover { background: rgba(145, 229, 246, 0.18); }
+.nav-underline .nav-link.active { color: #3F7CAC; font-weight: 700; border-bottom: 3px solid #3F7CAC; }
+.navbar { padding-left: 16px; background-color: #FFFFFF !important; border-bottom: 1px solid #A9714B; }
+.bslib-page-title { padding-left: 16px; background: #FFFFFF !important; border-bottom: 3px solid #3F7CAC !important; }
+.bslib-page-title .app-subtitle { color: #3F7CAC !important; }
+.bslib-page-title .app-title { color: #214E34 !important; }
+.card { background: #FFFFFF; border: 1px solid #D9EAF4; border-radius: 14px; box-shadow: 0 4px 16px rgba(63, 124, 172, 0.07); }
+#submit { background: linear-gradient(135deg, #3F7CAC 0%, #2C5E8A 100%); border: none; border-radius: 10px; font-weight: 700; letter-spacing: 0.01em; box-shadow: 0 4px 12px rgba(63, 124, 172, 0.28); }
+#submit:hover { filter: brightness(1.08); }
+.risk-pill-low { display: inline-block; background: #E4F2EA; color: #214E34; border: 1px solid #B7DEC8; border-radius: 8px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
+.risk-pill-mod { display: inline-block; background: #F7EE7F; color: #5C4419; border: 1px solid #E5D95C; border-radius: 8px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
+.risk-pill-high { display: inline-block; background: #F5EBE4; color: #7C4422; border: 1px solid #A9714B; border-radius: 8px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
+.taxi-banner { background: linear-gradient(90deg, rgba(145, 229, 246, 0.20) 0%, rgba(247, 238, 127, 0.18) 100%); border: 1px solid #BFE3F4; border-radius: 12px; padding: 14px 18px; margin-bottom: 16px; }
+h3, h4 { color: #214E34; }
 "
-
-
-# --------------------------------------------------------------------
-# Taxi-Out & Taxi-In Quantile Regression Models, Helpers & CSS
-# --------------------------------------------------------------------
-
-taxi_interval_plotly <- function(pred_out, pred_in, origin, destination,
-                                 apt_med_out, apt_med_in) {
-  x_max <- max(pred_out$q95, pred_in$q95, apt_med_out, apt_med_in, 32) * 1.12
-  
-  bars <- list(
-    list(type = "line", x0 = pred_out$q05, x1 = pred_out$q95, y0 = 2, y1 = 2, yref = "y",
-         layer = "below", line = list(color = "#9DBBE0", width = 18)),
-    list(type = "line", x0 = pred_in$q05, x1 = pred_in$q95, y0 = 1, y1 = 1, yref = "y",
-         layer = "below", line = list(color = "#9DBBE0", width = 18)),
-    list(type = "line", x0 = 30, x1 = 30, y0 = 1.62, y1 = 2.42, yref = "y",
-         line = list(color = "#C0392B", dash = "dash", width = 1.4)),
-    list(type = "line", x0 = 20, x1 = 20, y0 = 0.62, y1 = 1.42, yref = "y",
-         line = list(color = "#C0392B", dash = "dash", width = 1.4))
-  )
-  
-  notes <- list(
-    list(x = pred_out$q50, y = 2.33, text = sprintf("<b>Estimated: %.1f min</b>", pred_out$q50),
-         showarrow = FALSE, font = list(color = "#183153", size = 14), bgcolor = "white"),
-    list(x = pred_out$q05, y = 1.68, text = sprintf("%.0f min", round(pred_out$q05)),
-         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
-    list(x = pred_out$q95, y = 1.68, text = sprintf("%.0f min", round(pred_out$q95)),
-         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
-    list(x = 30, y = 2.45, text = " 30 min (long taxi-out)",
-         showarrow = FALSE, xanchor = "left", font = list(color = "#C0392B", size = 11)),
-    list(x = pred_in$q50, y = 1.33, text = sprintf("<b>Estimated: %.1f min</b>", pred_in$q50),
-         showarrow = FALSE, font = list(color = "#183153", size = 14), bgcolor = "white"),
-    list(x = pred_in$q05, y = 0.68, text = sprintf("%.0f min", round(pred_in$q05)),
-         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
-    list(x = pred_in$q95, y = 0.68, text = sprintf("%.0f min", round(pred_in$q95)),
-         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
-    list(x = 20, y = 1.45, text = " 20 min (long taxi-in)",
-         showarrow = FALSE, xanchor = "left", font = list(color = "#C0392B", size = 11))
-  )
-  
-  plot_ly() |>
-    add_markers(
-      x = c(pred_out$q05, pred_out$q50, pred_out$q95, pred_in$q05, pred_in$q50, pred_in$q95),
-      y = c(2, 2, 2, 1, 1, 1),
-      marker = list(size = c(11, 19, 11, 11, 19, 11),
-                    color = c("#2463A6", "#183153", "#2463A6", "#2463A6", "#183153", "#2463A6")),
-      hoverlabel = list(bgcolor = "#183153", font = list(color = "white")),
-      hoverinfo = "text",
-      text = c(
-        sprintf("<b>%.1f min</b><br>5th percentile at %s", pred_out$q05, origin),
-        sprintf("<b>Estimated median: %.1f min</b><br>Typical taxi-out at %s", pred_out$q50, origin),
-        sprintf("<b>%.1f min</b><br>95th percentile at %s", pred_out$q95, origin),
-        sprintf("<b>%.1f min</b><br>5th percentile at %s", pred_in$q05, destination),
-        sprintf("<b>Estimated median: %.1f min</b><br>Typical taxi-in at %s", pred_in$q50, destination),
-        sprintf("<b>%.1f min</b><br>95th percentile at %s", pred_in$q95, destination)
-      )
-    ) |>
-    add_markers(
-      x = c(apt_med_out, apt_med_in), y = c(2, 1),
-      marker = list(symbol = "diamond", size = 11, color = "#D97706",
-                    line = list(color = "white", width = 1.5)),
-      hoverlabel = list(bgcolor = "#92400E", font = list(color = "white")),
-      hoverinfo = "text",
-      text = c(
-        sprintf("<b>%s airport median: %.0f min</b>", origin, apt_med_out),
-        sprintf("<b>%s airport median: %.0f min</b>", destination, apt_med_in)
-      )
-    ) |>
-    layout(
-      shapes = bars, annotations = notes,
-      xaxis = list(title = "Taxi duration (min). Blue bar: 90% likely range; amber diamond: airport median",
-                   range = c(0, x_max), zeroline = FALSE, gridcolor = "#f1f5f9"),
-      yaxis = list(tickmode = "array", tickvals = c(1, 2),
-                   ticktext = c(sprintf("<b>Taxi-In</b><br>(%s)", destination),
-                                sprintf("<b>Taxi-Out</b><br>(%s)", origin)),
-                   range = c(0.45, 2.65), fixedrange = TRUE, showgrid = FALSE),
-      showlegend = FALSE, hovermode = "closest",
-      margin = list(t = 10, b = 50, l = 85, r = 20)
-    ) |>
-    config(displayModeBar = FALSE)
-}
-
-app_css <- paste(app_css, "
-.risk-pill-low { display: inline-block; background: #DCFCE7; color: #166534; border-radius: 6px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
-.risk-pill-mod { display: inline-block; background: #FEF3C7; color: #92400E; border-radius: 6px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
-.risk-pill-high { display: inline-block; background: #FEE2E2; color: #991B1B; border-radius: 6px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
-.taxi-banner { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 10px; padding: 14px 18px; margin-bottom: 16px; }
-")
-
-
 
 
 # ====================================================================
@@ -1304,11 +1222,23 @@ app_css <- paste(app_css, "
 
 ui <- page_sidebar(
 
-  theme = bs_theme(version = 5, bootswatch = "flatly", primary = "#2463A6"),
+  theme = bs_theme(
+    version = 5,
+    bootswatch = "flatly",
+    primary = "#3F7CAC",
+    secondary = "#A9714B",
+    success = "#214E34",
+    warning = "#F7EE7F",
+    bg = "#F4F9FC",
+    fg = "#162A22",
+    base_font = font_google("Plus Jakarta Sans"),
+    heading_font = font_google("Outfit")
+  ),
 
   title = div(
     style = "display: flex; align-items: center; gap: 14px; padding: 6px 0;",
-    icon("plane", style = "font-size: 1.8rem; color: #183153;"),
+    div(icon("plane", style = "font-size: 1.8rem; color: #3F7CAC;"),
+        style = "padding: 10px; border-radius: 12px; background: rgba(145, 229, 246, 0.30);"),
     div(
       h3("Flight Info Desk", class = "app-title"),
       p("Plan your flight with a clearer view of uncertainty", class = "app-subtitle")
@@ -1318,7 +1248,7 @@ ui <- page_sidebar(
   sidebar = sidebar(
     width = 320,
     tags$head(tags$style(HTML(app_css))),
-    h4("Your flight", style = "font-weight: 700; color: #183153;"),
+    h4("Your flight", style = "font-weight: 700; color: #214E34;"),
     selectInput("carrier", "Airline", choices = setNames(names(airline_names), airline_names)),
     selectInput("origin", "From", choices = airport_choices, selected = "ATL"),
     selectInput("dest", "To", choices = airport_choices, selected = "LAX"),
@@ -1378,7 +1308,7 @@ ui <- page_sidebar(
     condition = "output.show_results != true",
     card(
       card_body(
-        h4("Enter your flight and select Analyze my flight", style = "color: #183153;"),
+        h4("Enter your flight and select Analyze my flight", style = "color: #214E34;"),
         p(
           "You will see the chance that your flight leaves and arrives on time, how early or late it is likely to be, its chance of cancellation, and typical taxi times.",
           class = "small-muted"
@@ -1533,7 +1463,7 @@ server <- function(input, output, session) {
         div(
           class = "headline-block",
           h5("Chance of cancellation"),
-          div(pct_text(pred$p_cancel), class = "big-number", style = "color: #B91C1C;"),
+          div(pct_text(pred$p_cancel), class = "big-number", style = "color: #A9714B;"),
           small_text(
             HTML(sprintf("Estimated range: %s&ndash;%s", pct_text(pred$p_low), pct_text(pred$p_high))),
             info_icon("This is a 95% confidence interval for the estimated cancellation probability.")
@@ -1771,7 +1701,7 @@ server <- function(input, output, session) {
           style = "display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;",
           div(
             span(risk_tier$label, class = risk_tier$cls),
-            span(style = "margin-left: 10px; font-weight: 600; color: #183153;",
+            span(style = "margin-left: 10px; font-weight: 600; color: #214E34;",
                  sprintf("Estimated total ground taxi: %.0f min (network typical: %.0f min)",
                          tp$total_q50, tp$total_typ_all))
           ),
@@ -1788,8 +1718,8 @@ server <- function(input, output, session) {
           class = "headline-block",
           h5(sprintf("Chance of long taxi-out at %s (>30 min)", tp$origin)),
           div(pct_text(tp$p_long_out), class = "big-number",
-              style = if (tp$p_long_out >= 0.15) "color: #B91C1C;" else "color: #2463A6;"),
-          p(style = "font-size: 1.15rem; font-weight: 700; color: #183153; margin: 4px 0 2px;",
+              style = if (tp$p_long_out >= 0.15) "color: #A9714B;" else "color: #3F7CAC;"),
+          p(style = "font-size: 1.15rem; font-weight: 700; color: #214E34; margin: 4px 0 2px;",
             sprintf("Estimated taxi-out: %.1f min (range: %.0f–%.0f min)", tp$out$q50, tp$out$q05, tp$out$q95)),
           small_text(sprintf("%s (%.0f min) · Network median: %.0f min",
                              cmp_words(tp$out$q50 - tp$typ_out_apt, tp$origin), tp$typ_out_apt, tp$typ_out_all))
@@ -1798,8 +1728,8 @@ server <- function(input, output, session) {
           class = "headline-block headline-right",
           h5(sprintf("Chance of long taxi-in at %s (>20 min)", tp$destination)),
           div(pct_text(tp$p_long_in), class = "big-number",
-              style = if (tp$p_long_in >= 0.15) "color: #B91C1C;" else "color: #2463A6;"),
-          p(style = "font-size: 1.15rem; font-weight: 700; color: #183153; margin: 4px 0 2px;",
+              style = if (tp$p_long_in >= 0.15) "color: #A9714B;" else "color: #3F7CAC;"),
+          p(style = "font-size: 1.15rem; font-weight: 700; color: #214E34; margin: 4px 0 2px;",
             sprintf("Estimated taxi-in: %.1f min (range: %.0f–%.0f min)", tp$in_pred$q50, tp$in_pred$q05, tp$in_pred$q95)),
           small_text(sprintf("%s (%.0f min) · Network median: %.0f min",
                              cmp_words(tp$in_pred$q50 - tp$typ_in_apt, tp$destination), tp$typ_in_apt, tp$typ_in_all))
@@ -1833,7 +1763,7 @@ server <- function(input, output, session) {
     p(
       strong("Analysis Scope: "),
       taxi_bundle()$scope,
-      style = "color: #2463A6; margin-bottom: 10px;"
+      style = "color: #3F7CAC; margin-bottom: 10px;"
     )
   })
   
@@ -1847,7 +1777,7 @@ server <- function(input, output, session) {
       )
     ) +
       geom_col(
-        fill = "#2463A6",
+        fill = "#3F7CAC",
         width = 0.7
       ) +
       geom_text(
@@ -1886,7 +1816,7 @@ server <- function(input, output, session) {
       )
     ) +
       geom_col(
-        fill = "#D97706",
+        fill = "#A9714B",
         width = 0.7
       ) +
       geom_text(
