@@ -1297,8 +1297,8 @@ ui <- page_sidebar(
       textInput("arr_time", "Arrival time", value = "11:45", placeholder = "HH:MM")
     ),
     uiOutput("time_error"),
-    p("Times are local to each airport (HH:MM, 24-hour).", class = "small-muted"),
-    actionButton("submit", "Analyze my flight", class = "btn-primary btn-lg w-100"),
+    p("Times are 24-hour format (HH:MM).", class = "small-muted"),
+    actionButton("submit", "Analyze", class = "btn-primary btn-lg w-100"),
     hr(),
     p("Historical estimates based on past observations—not live flight status or definitive predictions.", class = "small-muted")
   ),
@@ -1336,9 +1336,9 @@ ui <- page_sidebar(
     condition = "output.show_results != true",
     card(
       card_body(
-        h4("Enter your flight and select Analyze my flight", style = "color: #214E34;"),
+        h4("Enter your flight information and analyze your travel plan.", style = "color: #214E34;"),
         p(
-          "You will see the chance that your flight leaves and arrives on time, how early or late it is likely to be, its chance of cancellation, and typical taxi times.",
+          "View on-time departure and arrival probabilities, expected delay or early arrival windows, cancellation likelihood, and average taxi times.",
           class = "small-muted"
         )
       )
@@ -1352,17 +1352,17 @@ ui <- page_sidebar(
       card_body(
         div(
           style = "text-align: center; max-width: 620px; margin: 12px auto 24px;",
-          span("PRE-FLIGHT RISK & TIMING GUIDE", class = "eyebrow-pill"),
+          span("PRE-FLIGHT RISK ANALYSIS GUIDE", class = "eyebrow-pill"),
           h3("Know what to expect before you book or board", style = "font-weight: 800; margin-top: 10px;"),
           p(
-            "Enter your carrier, route, date, and scheduled times on the left to see historical on-time odds, expected delay ranges, and taxi congestion.",
+            "Enter your carrier, route, date, and scheduled times on the left to see historical trends on cancellation, delays, ideal times and many more.",
             class = "small-muted"
           )
         ),
         layout_columns(
           col_widths = c(3, 3, 3, 3),
           div(class = "preview-tile", icon("clock", class = "tile-icon"), h6("On-Time Odds"), p("Departure & arrival probabilities with 90% delay ranges.", class = "small-muted")),
-          div(class = "preview-tile", icon("ban", class = "tile-icon"), h6("Cancellation Risk"), p("Flight-specific risk benchmarked against the network average.", class = "small-muted")),
+          div(class = "preview-tile", icon("ban", class = "tile-icon"), h6("Cancellation Risk"), p("Flight-specific risk benchmarked against the historical average.", class = "small-muted")),
           div(class = "preview-tile", icon("road", class = "tile-icon"), h6("Ground Taxi"), p("Expected taxi-out and taxi-in times at both airports.", class = "small-muted")),
           div(class = "preview-tile", icon("sun", class = "tile-icon"), h6("Best Hour to Fly"), p("Full 24-hour comparison to spot lower-delay departure windows.", class = "small-muted"))
         )
