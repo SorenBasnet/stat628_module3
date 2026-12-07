@@ -1,0 +1,186 @@
+---
+title: "Holiday-Aware Flight Cancellation Model"
+author: "STAT 628 Module 3"
+date: "2026-12-06"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=FALSE)
+suppressPackageStartupMessages({library(tidyverse); library(lubridate); library(xgboost); library(pROC); library(PRROC)})
+set.seed(628)
+```
+
+# Goal and modeling decisions
+
+Cancellation is rare, so accuracy alone is not useful. This workflow emphasizes precision-recall performance, recall, precision, and F1, with a decision threshold selected on a calibration period. A chronological split measures performance on later dates. Holidays are calendar events known before a flight: holiday windows are generated from calendar rules, not inferred from dates present in the sample.
+
+The model uses information available when a user requests a forecast: date, airline, route, scheduled departure/arrival times and duration, route distance, and airport/airline hub indicators. It excludes realized delays, taxi times, cancellation code, and fields only known after operations begin.
+
+# Data and leakage-safe features
+
+```{r data}
+data_path <- "data/data.csv"
+if (!file.exists(data_path)) stop("Run from project root; data/data.csv was not found.")
+dat <- readr::read_csv(data_path, show_col_types=FALSE) |>
+  rename_with(tolower) |>
+  mutate(date=as.Date(date), cancelled=as.integer(cancelled)) |>
+  filter(airline %in% c("AA","DL","UA"),
+         origin %in% c("ATL","DFW","ORD","DEN","LAX","JFK","MCO","LAS","MIA","SFO"),
+         destination %in% c("ATL","DFW","ORD","DEN","LAX","JFK","MCO","LAS","MIA","SFO"),
+         cancelled %in% 0:1, !is.na(date))
+nth_weekday <- function(y,m,weekday,n) {
+  first <- lubridate::make_date(y,m,1)
+  first + (weekday-lubridate::wday(first,week_start=1)) %% 7 + 7*(n-1)
+}
+holiday_calendar <- function(years) purrr::map_dfr(years,function(y) tibble(
+  holiday_name=c("Labor Day","Thanksgiving","Christmas"),
+  holiday_date=c(nth_weekday(y,9,1,1),nth_weekday(y,11,4,4),lubridate::make_date(y,12,25))))
+hhmm_minutes <- function(z) {
+  z <- suppressWarnings(as.numeric(z)); h <- z %/% 100; m <- z %% 100
+  ifelse(is.finite(z)&h<=23&m<60,h*60+m,NA_real_)
+}
+feature_recipe <- function(x) {
+  x <- x |> mutate(date=as.Date(date),airline=as.character(airline),origin=as.character(origin),destination=as.character(destination))
+  years <- lubridate::year(x$date)
+  cal <- holiday_calendar(seq(min(years,na.rm=TRUE)-1L,max(years,na.rm=TRUE)+1L))
+  hf <- purrr::map_dfr(x$date,function(d) {
+    delta <- as.integer(d-cal$holiday_date)
+    windows <- c(0L,3L,7L)[match(cal$holiday_name,c("Labor Day","Thanksgiving","Christmas"))]
+    ix <- which(abs(delta)<=windows)
+    if(!length(ix)) return(tibble(holiday_name="No",holiday_offset=99L))
+    j <- ix[which.min(abs(delta[ix]))]
+    tibble(holiday_name=cal$holiday_name[j],holiday_offset=delta[j])
+  })
+  dep <- hhmm_minutes(x$scheduled_departure_time); arr <- hhmm_minutes(x$scheduled_arrival_time)
+  tibble(airline=factor(x$airline,levels=c("AA","DL","UA")),
+    origin=factor(x$origin,levels=c("ATL","DFW","ORD","DEN","LAX","JFK","MCO","LAS","MIA","SFO")),
+    destination=factor(x$destination,levels=c("ATL","DFW","ORD","DEN","LAX","JFK","MCO","LAS","MIA","SFO")),
+    route=factor(paste(x$origin,x$destination,sep="-")),
+    year=as.integer(years),month=lubridate::month(x$date),day_of_month=lubridate::day(x$date),
+    weekday=factor(lubridate::wday(x$date,week_start=1),levels=1:7),
+    day_of_year_sin=sin(2*pi*lubridate::yday(x$date)/365.25),day_of_year_cos=cos(2*pi*lubridate::yday(x$date)/365.25),
+    dep_minutes=dep,arr_minutes=arr,dep_hour_sin=sin(2*pi*dep/1440),dep_hour_cos=cos(2*pi*dep/1440),
+    duration=as.numeric(x$scheduled_duration),distance=as.numeric(x$distance),
+    origin_hub=as.integer(x$origin_hub),destination_hub=as.integer(x$destination_hub),
+    holiday_name=factor(hf$holiday_name,levels=c("No","Labor Day","Thanksgiving","Christmas")),
+    holiday_offset=hf$holiday_offset,is_holiday=as.integer(hf$holiday_name!="No"),
+    holiday_before=as.integer(hf$holiday_offset<0&hf$holiday_name!="No"),
+    holiday_after=as.integer(hf$holiday_offset>0&hf$holiday_name!="No"))
+}
+x <- feature_recipe(dat); y <- dat$cancelled
+summary_tbl <- tibble(rows=nrow(dat),positives=sum(y==1),cancellation_rate=mean(y==1),first_date=min(dat$date),last_date=max(dat$date))
+summary_tbl
+```
+
+Holiday features identify the holiday, signed days before/after, and whether the date is the holiday itself. This supports distinct Thanksgiving and Christmas patterns and asymmetric travel windows. Circular day-of-year and departure-time terms avoid discontinuities at year-end and midnight. Route and airport identity retain route-level differences. All fields are known before departure.
+
+# Temporal training and calibration
+
+The final 20% of unique dates are held out for forward validation. Earlier dates are divided again: the initial fit subset selects boosting rounds using stratified cross-validation, while a later calibration subset selects the alert threshold. The final model is refit on all pre-validation dates.
+
+```{r split}
+unique_dates <- sort(unique(dat$date))
+cut_date <- unique_dates[max(1L,floor(.80*length(unique_dates)))]
+train_idx <- dat$date<cut_date; valid_idx <- !train_idx
+train_dates <- sort(unique(dat$date[train_idx]))
+cal_cut <- train_dates[max(1L,floor(.80*length(train_dates)))]
+fit_idx <- train_idx & dat$date<cal_cut; cal_idx <- train_idx & dat$date>=cal_cut
+stopifnot(any(train_idx),any(valid_idx),length(unique(y[train_idx]))==2L)
+c(training_end=max(dat$date[train_idx]),validation_start=min(dat$date[valid_idx]),fit_n=sum(fit_idx),calibration_n=sum(cal_idx),validation_n=sum(valid_idx))
+```
+
+# Encode predictors and train
+
+Missing scheduled inputs are imputed using medians learned on the fitting subset. Factor levels are fixed to known domains, and the prediction matrix is aligned to saved training columns. Positive-class weight is the negative/positive ratio on the fitting subset, increasing the cost of missed cancellations while preserving the observed data distribution.
+
+```{r fit, cache=TRUE}
+feature_names <- names(x); cat_features <- names(x)[vapply(x,is.factor,logical(1))]
+medians <- vapply(x[fit_idx,setdiff(feature_names,cat_features),drop=FALSE],function(z) median(z[is.finite(z)],na.rm=TRUE),numeric(1))
+medians[!is.finite(medians)] <- 0
+impute <- function(z) {for(nm in names(medians)) z[[nm]][!is.finite(z[[nm]])|is.na(z[[nm]])] <- medians[[nm]]; z}
+x <- impute(x); mm <- model.matrix(~.-1,data=x); feature_columns <- colnames(mm)
+d_fit <- xgb.DMatrix(mm[fit_idx,,drop=FALSE],label=y[fit_idx]); d_cal <- xgb.DMatrix(mm[cal_idx,,drop=FALSE],label=y[cal_idx]); d_valid <- xgb.DMatrix(mm[valid_idx,,drop=FALSE],label=y[valid_idx])
+pos_weight <- sum(y[fit_idx]==0)/sum(y[fit_idx]==1)
+params <- list(objective="binary:logistic",eval_metric="aucpr",scale_pos_weight=pos_weight,max_depth=5,eta=.03,subsample=.8,colsample_bytree=.8,min_child_weight=10,gamma=.5,lambda=2,alpha=.1,tree_method="hist")
+set.seed(628)
+cv <- xgb.cv(params=params,data=d_fit,nrounds=1800,nfold=5,stratified=TRUE,early_stopping_rounds=40,maximize=TRUE,verbose=0)
+best_nrounds <- cv$best_iteration
+if(is.null(best_nrounds)||!length(best_nrounds)||is.na(best_nrounds)) best_nrounds <- which.max(cv$evaluation_log$test_aucpr_mean)
+fit_model <- function(rows) xgb.train(params=params,data=xgb.DMatrix(mm[rows,,drop=FALSE],label=y[rows]),nrounds=best_nrounds,verbose=0)
+cal_model <- fit_model(fit_idx); cal_prob <- predict(cal_model,d_cal)
+threshold_grid <- seq(.001,.25,by=.001)
+threshold_metrics <- purrr::map_dfr(threshold_grid,function(th) {
+ p<-cal_prob>=th;tp<-sum(p&y[cal_idx]==1);fp<-sum(p&y[cal_idx]==0);fn<-sum(!p&y[cal_idx]==1)
+ pr<-ifelse(tp+fp,tp/(tp+fp),0);re<-ifelse(tp+fn,tp/(tp+fn),0)
+ tibble(threshold=th,precision=pr,recall=re,f1=ifelse(pr+re>0,2*pr*re/(pr+re),0))
+})
+selected_threshold <- threshold_metrics$threshold[which.max(threshold_metrics$f1)]
+final_model <- fit_model(train_idx); valid_prob <- predict(final_model,d_valid)
+```
+
+# Forward validation results
+
+Threshold metrics use the calibration-selected threshold and are not tuned on validation labels. PR-AUC and ROC-AUC measure ranking across thresholds. The selected threshold optimizes F1; where missed cancellations have higher cost, select an operating point for target recall or expected cost instead.
+
+```{r metrics}
+metric_at <- function(prob,truth,threshold) {
+ pred<-prob>=threshold;tp<-sum(pred&truth==1);fp<-sum(pred&truth==0);fn<-sum(!pred&truth==1);tn<-sum(!pred&truth==0)
+ pr<-ifelse(tp+fp,tp/(tp+fp),0);re<-ifelse(tp+fn,tp/(tp+fn),0);sp<-ifelse(tn+fp,tn/(tn+fp),0)
+ tibble(threshold=threshold,precision=pr,recall=re,specificity=sp,f1=ifelse(pr+re>0,2*pr*re/(pr+re),0),tp=tp,fp=fp,fn=fn,tn=tn)
+}
+truth_valid <- y[valid_idx]
+roc_auc <- as.numeric(pROC::auc(pROC::roc(truth_valid,valid_prob,quiet=TRUE)))
+pr_auc <- PRROC::pr.curve(scores.class0=valid_prob[truth_valid==1],scores.class1=valid_prob[truth_valid==0],curve=FALSE)$auc.integral
+validation_results <- metric_at(valid_prob,truth_valid,selected_threshold) |> mutate(roc_auc=roc_auc,pr_auc=pr_auc,validation_prevalence=mean(truth_valid),.before=1)
+validation_results
+```
+
+```{r holiday-audit}
+validation_audit <- tibble(date=dat$date[valid_idx],actual=truth_valid,probability=valid_prob,holiday=x$holiday_name[valid_idx]) |>
+ group_by(holiday) |> summarise(flights=n(),cancellations=sum(actual),observed_rate=mean(actual),mean_predicted_risk=mean(probability),recall_at_threshold=ifelse(sum(actual)>0,sum(probability>=selected_threshold&actual==1)/sum(actual),NA_real_),.groups="drop")
+validation_audit
+```
+
+Compare validation PR-AUC with validation cancellation prevalence, the no-skill PR baseline. Holiday subgroup estimates may be noisy because positives are rare; use them as diagnostics, not guarantees.
+
+# Application prediction interface
+
+The RDS bundle contains the fitted booster, callable prediction function, schema, imputation values, threshold, and validation results. `bundle$predict()` accepts rows with `date`, `airline`, `origin`, `destination`, `scheduled_departure_time`, `scheduled_arrival_time`, `scheduled_duration`, `distance`, `origin_hub`, and `destination_hub`. Times use HHMM as in `data.csv`. It returns probability plus the selected-threshold flag; probability is a risk estimate, not a guarantee.
+
+```{r save-model}
+application_predict <- local({
+ model <- final_model; feature_columns <- feature_columns
+ saved_medians <- medians; threshold <- selected_threshold
+ function(newdata) {
+  required<-c("date","airline","origin","destination","scheduled_departure_time","scheduled_arrival_time","scheduled_duration","distance","origin_hub","destination_hub")
+  missing<-setdiff(required,names(newdata));if(length(missing)) stop("Missing required inputs: ",paste(missing,collapse=", "))
+  z<-feature_recipe(newdata)
+  for(nm in names(saved_medians)) z[[nm]][!is.finite(z[[nm]])|is.na(z[[nm]])] <- saved_medians[[nm]]
+  raw<-matrix(0,nrow=nrow(z),ncol=length(feature_columns),dimnames=list(NULL,feature_columns))
+  for(nm in names(z)) {
+   v<-z[[nm]]
+   if(is.factor(v)) for(lev in levels(v)) {cn<-paste0(nm,lev);if(cn %in% feature_columns) raw[,cn]<-as.integer(v==lev)}
+   else if(nm %in% feature_columns) raw[,nm]<-v
+  }
+  probability<-predict(model,xgb.DMatrix(raw))
+  tibble(cancellation_probability=probability,cancellation_flag=as.integer(probability>=threshold),threshold=threshold)
+ }
+})
+bundle<-list(model=final_model,predict=application_predict,feature_columns=feature_columns,feature_names=feature_names,categorical_features=cat_features,medians=medians,threshold=selected_threshold,best_nrounds=best_nrounds,scale_pos_weight=pos_weight,validation=validation_results,holiday_validation=validation_audit,training_date_range=range(dat$date[train_idx]),validation_date_range=range(dat$date[valid_idx]),recipe_version="holiday-aware-v1")
+dir.create("models",showWarnings=FALSE)
+xgb.save(final_model,"models/cancellation_xgb.ubj")
+saveRDS(bundle,"models/cancellation_model_bundle.rds")
+readr::write_csv(validation_results,"models/cancellation_validation_metrics.csv")
+xgb.importance(model=final_model) |> head(20)
+```
+
+# Changes and limits
+
+This workflow generates holidays from calendar rules, adds holiday identity and signed window effects, uses forward date splits, excludes post-event leakage predictors, weights the minority class, selects a threshold on a separate calibration slice, and saves a callable bundle with matching preprocessing.
+
+This is predictive, not causal. Data cover September–December and a limited number of years, so other months are out of scope. Late-2025 may contain unusual operational shocks; monitor prevalence and calibration after deployment and retrain with new data. Use only information available at forecast time.
