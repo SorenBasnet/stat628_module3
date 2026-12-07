@@ -12,6 +12,7 @@ library(Matrix)
 library(pROC)
 library(PRROC)
 library(knitr)
+library(scales)
 ```
 
 # 1. Introduction
@@ -25,8 +26,8 @@ taxi-in durations and flight delays.
 The primary objectives are:
 
 1. Examine the distributions of taxi-out and taxi-in times.
-2. Investigate the relationship between taxi-out time and departure delays.
-3. Investigate the relationship between taxi-in time and arrival delays.
+2. Investigate the relationship between taxi-out,taxi-in time and departure delays.
+3. Investigate the relationship between taxi-out, taxi-in time and arrival delays.
 4. Evaluate the association between both taxi durations and flight delays
    using multiple linear regression.
 5. Prepare predictive models for taxi-out and taxi-in durations using
@@ -174,7 +175,24 @@ data <- data %>%
   mutate(
     route = paste(origin, destination, sep = "-")
   )
+
+data <- data %>%
+  mutate(
+    total_taxi_duration = taxi_out + taxi_in
+  )
+
+
+# Transform the delay variable into delay >= 15
+
+data <- data %>%
+  mutate(
+    is_delayed = if_else(departure_delay >= 15, 1, 0)
+  )
+
 ```
+
+
+
 
 ## 2.4 Completed Flights
 
@@ -206,17 +224,16 @@ We first examine the distributions of taxi-out and taxi-in durations.
 
 ```{r taxi-distributions}
 taxi_long <- taxi_data %>%
-  select(taxi_out, taxi_in) %>%
+  mutate(
+    total_taxi_duration = taxi_in + taxi_out
+  ) %>%
+  select(taxi_in, taxi_out, total_taxi_duration) %>%
   pivot_longer(
     cols = everything(),
     names_to = "taxi_type",
     values_to = "taxi_time"
   ) %>%
-  filter(
-    !is.na(taxi_time),
-    is.finite(taxi_time),
-    taxi_time >= 0
-  )
+  filter(!is.na(taxi_time))
 
 ggplot(taxi_long, aes(x = taxi_time)) +
   geom_histogram(
@@ -229,7 +246,8 @@ ggplot(taxi_long, aes(x = taxi_time)) +
     scales = "free",
     labeller = as_labeller(c(
       taxi_in = "Taxi In Time (minutes)",
-      taxi_out = "Taxi Out Time (minutes)"
+      taxi_out = "Taxi Out Time (minutes)", 
+      total_taxi_duration = "Total Taxi Duration (minutes)"
     ))
   ) +
   labs(
@@ -241,13 +259,9 @@ ggplot(taxi_long, aes(x = taxi_time)) +
 ```
 
 
-
-
-
 ## 3.2 Log-Transformed Distributions
 
-Log transformations allow us to examine the distributions while
-reducing the influence of extreme observations.
+Log transformations allow us to examine the distributions while reducing the influence of extreme observations.
 
 Zero-valued observations are excluded from the log transformation.
 
@@ -267,12 +281,13 @@ ggplot(taxi_log, aes(x = log_taxi_time)) +
     scales = "free",
     labeller = as_labeller(c(
       taxi_in = "Log Taxi In Time (log minutes)",
-      taxi_out = "Log Taxi Out Time (log minutes)"
+      taxi_out = "Log Taxi Out Time (log minutes)", 
+      total_taxi_duration = "Log Total Taxi Duration (minutes)"
     ))
   ) +
   labs(
     title = "Log-Transformed Taxi-Time Distributions",
-    x = "Log(Taxi Time)",
+    x = "Log Transfored Taxi Time",
     y = "Number of Flights"
   ) +
   theme_minimal(base_size = 12)
@@ -289,7 +304,11 @@ taxi_summary <- taxi_data %>%
 
     taxi_in_mean = mean(taxi_in, na.rm = TRUE),
     taxi_in_median = median(taxi_in, na.rm = TRUE),
-    taxi_in_sd = sd(taxi_in, na.rm = TRUE)
+    taxi_in_sd = sd(taxi_in, na.rm = TRUE),
+    
+    taxi_tot_mean = mean(total_taxi_duration, na.rm=TRUE), 
+    taxi_tot_median = median(total_taxi_duration, na.rm=TRUE),
+    taxi_tot_sd = sd(total_taxi_duration, na.rm=TRUE)
   )
 
 kable(
@@ -315,13 +334,20 @@ ggplot(taxi_long, aes(x = taxi_type, y = taxi_time, fill = taxi_type)) +
   ) +
   scale_x_discrete(
     labels = c(
-      taxi_in = "Taxi In Time (minutes)",
-      taxi_out = "Taxi Out Time (minutes)"
+      taxi_in = "Taxi In Time",
+      taxi_out = "Taxi Out Time",
+      total_taxi_duration = "Total Taxi Duration"
     )
   ) +
-  scale_fill_manual(values = c(taxi_in = "#2463A6", taxi_out = "#4A90E2")) +
+  scale_fill_manual(
+    values = c(
+      taxi_in = "#2463A6",
+      taxi_out = "#4A90E2",
+      total_taxi_duration = "#66A61E"
+    )
+  ) +
   labs(
-    title = "Comparison of Taxi-In and Taxi-Out Times",
+    title = "Comparison of Taxi-In, Taxi-Out, and Total Taxi Times",
     subtitle = "Boxes show median and interquartile range; orange diamonds indicate mean",
     x = NULL,
     y = "Time (minutes)"
@@ -389,6 +415,13 @@ kable(
 )
 ```
 
+
+We can observe that longer taxi-out durations are associated with higher average departure and therefore resulting in delayed departures. This association is prominent when taxi-out duration exceeds 30 minutes. 
+
+These findings suggest that extended group operations may be an important indicator of departure distruptions. 
+
+
+
 ## 4.3 Average Departure Delay
 
 ```{r taxi-out-mean-delay}
@@ -408,7 +441,10 @@ ggplot(
     y = "Average Departure Delay (minutes)"
   ) +
   theme_minimal(base_size = 12) +
-  theme(panel.grid.minor = element_blank())
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(hjust = 0.5)
+  )
 ```
 
 ## 4.4 Departure Delay Rate
@@ -433,7 +469,8 @@ ggplot(
     y = "Departure Delay Rate (%)"
   ) +
   theme_minimal(base_size = 12) +
-  theme(panel.grid.minor = element_blank())
+  theme(panel.grid.minor = element_blank(), 
+        plot.title = element_text(hjust = 0.5))
 ```
 
 **Relationship Between Taxi-Out and Departure Delay:** Excluding the anomalous $0\text{--}5$ minute bin---which contains only $9$ flights (likely representing data-entry edge cases or specialized short-field operations with a $44.4\%$ delay rate)---a clear, monotonic positive relationship emerges between `taxi_out` duration and `departure_delay`. For flights with normal `taxi_out` durations between $5$ and $20$ minutes (representing over $62\%$ of the dataset), the departure delay rate remains stable at roughly $14.8\%$ to $15.9\%$, and the median departure delay is $-2$ minutes (meaning typical flights push back slightly ahead of schedule). However, once `taxi_out` exceeds $30$ minutes, both average delay and delay frequency accelerate sharply: flights in the $30\text{--}45$, $45\text{--}60$, and $60+$ minute brackets experience mean departure delays of $13.75$, $17.13$, and $23.59$ minutes, respectively, with the delay rate more than doubling to $31.87\%$ in the $60+$ minute group. Operationally, this suggests that airport surface congestion and severe weather events simultaneously force flights to hold at the gate (inflating `departure_delay`) and wait in long departure queues after pushback (inflating `taxi_out` time).
@@ -497,6 +534,10 @@ kable(
 )
 ```
 
+Longer taxi-in durations are strongly associated with increased arrival delays
+
+
+
 ## 5.3 Average Arrival Delay
 
 ```{r taxi-in-mean-delay}
@@ -516,7 +557,8 @@ ggplot(
     y = "Average Arrival Delay (minutes)"
   ) +
   theme_minimal(base_size = 12) +
-  theme(panel.grid.minor = element_blank())
+  theme(panel.grid.minor = element_blank(), 
+        plot.title = element_text(hjust = 0.5))
 ```
 
 ## 5.4 Arrival Delay Rate
@@ -538,17 +580,241 @@ ggplot(
     y = "Arrival Delay Rate (%)"
   ) +
   theme_minimal(base_size = 12) +
-  theme(panel.grid.minor = element_blank())
+  theme(panel.grid.minor = element_blank(), 
+        plot.title = element_text(hjust = 0.5))
 ```
 
 
 **Asymmetric Impact of Taxi-In on Arrival Delay:** Compared to `taxi_out`, prolonged `taxi_in` times exhibit a much steeper, near-one-to-one escalation in arrival delays. Across the two largest categories ($5\text{--}10$ and $10\text{--}15$ minutes, accounting for $\approx 77\%$ of completed flights), airlines absorb normal ground transit easily: mean arrival delays are $-0.24$ and $2.88$ minutes, with median arrival delays of $-10$ and $-7$ minutes. Once `taxi_in` surpasses $30$ minutes, however, schedule buffers are completely exhausted. Flights with $30\text{--}45$ minutes of `taxi_in` average $21.96$ minutes of arrival delay ($38.2\%$ delayed), rising to $39.13$ minutes ($76.45\%$ delayed) for $45\text{--}60$ minutes, and peaking at $78.65$ minutes---with $96.0\%$ of flights officially delayed---when `taxi_in` exceeds $60$ minutes. Because `arrival_delay` is measured at gate-in ("wheels-in"), excessive `taxi_in` directly translates minute-for-minute into late arrivals, typically driven by destination gate unavailability or ramp gridlock.
+
+# 6. Total Taxi Duration 
+
+Grouping Total Taxi Durations
+```{r}
+taxi_data <- taxi_data %>%
+  mutate(
+    total_taxi_duration = taxi_out + taxi_in,
+    total_taxi_group = cut(
+      total_taxi_duration,
+      breaks = c(-Inf, 5, 10, 15, 20, 30, 45, 60, Inf),
+      labels = c(
+        "0-5", "5-10", "10-15", "15-20",
+        "20-30", "30-45", "45-60", "60+"
+      ),
+      right = FALSE,
+      ordered_result = TRUE
+    ),
+    arrival_delayed = case_when(
+      is.na(arrival_delay) ~ NA_integer_,
+      arrival_delay > 15 ~ 1L,
+      TRUE ~ 0L
+    )
+  )
+```
+
+
+Arrival delay summarized by Total Taxi Duration 
+```{r}
+total_taxi_summary <- taxi_data %>%
+  filter(
+    !is.na(total_taxi_group),
+    !is.na(arrival_delay)
+  ) %>%
+  group_by(total_taxi_group) %>%
+  summarise(
+    flights = n(),
+    mean_total_taxi = mean(total_taxi_duration, na.rm = TRUE),
+    mean_arrival_delay = mean(arrival_delay, na.rm = TRUE),
+    median_arrival_delay = median(arrival_delay, na.rm = TRUE),
+    arrival_delay_rate =
+      mean(arrival_delayed, na.rm = TRUE) * 100,
+    .groups = "drop"
+  )
+
+kable(
+  total_taxi_summary %>%
+    mutate(across(where(is.numeric), ~ round(.x, 2))),
+  caption = "Arrival Delay Summary by Total Taxi Duration"
+)
+```
+
+```{r}
+ggplot(
+  total_taxi_summary,
+  aes(x = total_taxi_group, y = mean_arrival_delay)
+) +
+  geom_col(fill = "#2463A6", width = 0.7) +
+  geom_text(
+    aes(label = round(mean_arrival_delay, 1)),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  labs(
+    title = "Average Arrival Delay by Total Taxi Duration",
+    x = "Total Taxi Duration (minutes)",
+    y = "Average Arrival Delay (minutes)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(hjust = 0.5)
+  )
+```
+
+
+Arrival Delay Rate 
+
+```{r}
+ggplot(
+  total_taxi_summary,
+  aes(x = total_taxi_group, y = arrival_delay_rate)
+) +
+  geom_col(fill = "#D97706", width = 0.7) +
+  geom_text(
+    aes(label = paste0(round(arrival_delay_rate, 1), "%")),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  labs(
+    title = "Arrival Delay Rate by Total Taxi Duration",
+    x = "Total Taxi Duration (minutes)",
+    y = "Arrival Delay Rate (%)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(hjust = 0.5)
+  )
+```
+Total taxi duration combines two distinct operational processes. Also, because total taxi time includes taxi-in, which occurs after landing, its association with arrival delay should not be interpreted as evidence that taxi time causes the aircraft to arrive late.
 
 
 # 6. Multiple Linear Regression
 
 We use multiple linear regression to examine the association
 between taxi-out and taxi-in durations and flight delays.
+
+Before moving forward, we will investigar Departure Delay Variable 
+
+```{r}
+ggplot(data, aes(y = departure_delay)) +
+  geom_boxplot(fill = "skyblue", color = "darkblue", width = 0.3) +
+  labs(title = "Distribution of Test Scores", y = "Score") +
+  theme_minimal() +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+```
+
+We have extreme outliers, lets look at data distribution. 
+
+```{r}
+ggplot(data, aes(x = departure_delay)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 10, 
+                 fill = "gray90", color = "white") +
+  geom_density(color = "darkblue", linewidth = 1) +
+  labs(
+    title = "Distribution of Departure Delays",
+    x = "Departure delays (minutes)",
+    y = "Density"
+  ) +
+  scale_x_continuous(labels = label_comma()) + # Forces standard numbers (no scientific notation like 1e+03)
+  theme(
+     plot.title = element_text(hjust = 0.5)
+  )
+```
+
+
+
+```{r}
+
+summary_df <- data %>%
+  filter(!is.na(origin), !is.na(season)) %>%
+  group_by(origin, season) %>%
+  summarise(
+    p90_delay = quantile(departure_delay, 0.90, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+ggplot(summary_df, aes(x = season, y = origin, fill = p90_delay)) +
+  geom_tile(color = "white", linewidth = 0.8) +
+  geom_text(aes(label = round(p90_delay, 0)), color = "black", size = 3.5) + # Prints exact minutes in each cell
+  scale_fill_gradient(low = "#f7fbff", high = "red") +
+  labs(
+    title = "90th Percentile Departure Delay (Minutes)",
+    subtitle = "90% of flights depart within this delay window",
+    x = "Season",
+    y = "Origin Airport",
+    fill = "Minutes"
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5), 
+    plot.subtitle = element_text(hjust = 0.5)
+  )
+
+
+```
+
+Need to investigate the distribution more
+```{r}
+data %>%
+  summarise(
+    min_delay = min(departure_delay, na.rm = TRUE),
+    q50 = quantile(departure_delay, 0.50, na.rm = TRUE),
+    q75 = quantile(departure_delay, 0.75, na.rm = TRUE),
+    q90 = quantile(departure_delay, 0.90, na.rm = TRUE),
+    q95 = quantile(departure_delay, 0.95, na.rm = TRUE),
+    q99 = quantile(departure_delay, 0.99, na.rm = TRUE),
+    max_delay = max(departure_delay, na.rm = TRUE),
+    skewness = moments::skewness(departure_delay, na.rm = TRUE)
+  )
+```
+
+```{r}
+ggplot(data, aes(x = departure_delay)) +
+  geom_histogram(
+    bins = 100,
+    fill = "#2463A6",
+    color = "white"
+  ) +
+  labs(
+    title = "Distribution of Departure Delays",
+    x = "Departure Delay (minutes)",
+    y = "Number of Flights"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5)
+  )
+```
+```{r}
+ggplot(data, aes(x = departure_delay)) +
+  geom_histogram(
+    bins = 80,
+    fill = "#2463A6",
+    color = "white"
+  ) +
+  coord_cartesian(
+    xlim = quantile(
+      data$departure_delay,
+      c(0.01, 0.90),
+      na.rm = TRUE
+    )
+  ) +
+  labs(
+    title = "Departure Delay Distribution (Central 90%)",
+    x = "Departure Delay (minutes)",
+    y = "Number of Flights"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+
+
+
+
+
+
 
 ## 6.1 Departure Delay Model
 
@@ -564,19 +830,19 @@ DepartureDelay_i =
 ```{r departure-regression}
 taxi_departure_data <- taxi_data %>%
   select(
-    departure_delay,
+    is_delayed,
     taxi_out,
     taxi_in
   ) %>%
   drop_na() %>%
   filter(
-    is.finite(departure_delay),
+    is.finite(is_delayed),
     is.finite(taxi_out),
     is.finite(taxi_in)
   )
 
 m_taxi_departure <- lm(
-  departure_delay ~ taxi_out + taxi_in,
+  is_delayed ~ taxi_out + taxi_in,
   data = taxi_departure_data
 )
 
@@ -632,6 +898,207 @@ m_taxi_departure %>%
 
 
 **Departure Delay Model (`m_taxi_departure`):** As expected chronologically, `taxi_in` at the destination has no statistically significant association with origin `departure_delay` ($\hat{\beta}_2 = 0.011$, $p = 0.386$). Conversely, `taxi_out` shows a highly significant positive association ($\hat{\beta}_1 = 0.242$, $t = 25.21$, $p < 2 \times 10^{-16}$), indicating that each additional minute of taxi-out is associated with roughly $0.24$ minutes of additional departure delay. However, the $R^2$ is very small ($0.0022$), confirming that ground taxi duration accounts for less than $1\%$ of the total variance in pushback delays, which are primarily governed by upstream aircraft rotation, maintenance, and crew readiness.
+
+### 6.1 Adding season for investigating if certain times of the year contributes to fluctuations in departure delays 
+
+```{r}
+m2 <- lm(
+  is_delayed ~ taxi_out + taxi_in + season,
+  data = data
+)
+
+summary(m2)
+```
+
+```{r}
+m2 %>%
+  tidy(conf.int = TRUE) %>%
+  mutate(
+    term = recode(
+      term,
+      "(Intercept)" = "Intercept",
+      "total_taxi_duration" = "Total Taxi Duration (min)"
+    ),
+    p.value = ifelse(
+      p.value < 0.001,
+      "< 0.001",
+      sprintf("%.3f", p.value)
+    )
+  ) %>%
+  select(
+    Term = term,
+    Estimate = estimate,
+    `Std. Error` = std.error,
+    `95% CI Low` = conf.low,
+    `95% CI High` = conf.high,
+    `t-statistic` = statistic,
+    `p-value` = p.value
+  ) %>%
+  kable(
+    digits = 3,
+    align = "lrrrrrr",
+    caption = "Multiple Linear Regression: Arrival Delay ~ Total Taxi Duration + Season"
+  )
+
+m2 %>%
+  glance() %>%
+  transmute(
+    `Observations (n)` = format(nobs, big.mark = ","),
+    `R-squared` = sprintf("%.4f", r.squared),
+    `Adj. R-squared` = sprintf("%.4f", adj.r.squared),
+    `Residual Std. Error` = round(sigma, 2),
+    `F-statistic` = round(statistic, 1),
+    `Model p-value` = ifelse(
+      p.value < 0.001,
+      "< 0.001",
+      sprintf("%.3f", p.value)
+    )
+  ) %>%
+  kable(
+    align = "rrrrrr",
+    caption = "Model Fit Statistics (Total Taxi Duration Model)"
+  )
+```
+ 
+ 
+# investigate interaction between time of day, holiday, airport 
+```{r}
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(scales)
+
+# Reshape the 5 delay-cause columns into long format and calculate shares
+causes_df <- data %>%
+  select(origin, carrier_delay, weather_delay, nas_delay, security_delay, late_aircraft_delay) %>%
+  pivot_longer(
+    cols = ends_with("_delay"),
+    names_to = "cause",
+    values_to = "minutes"
+  ) %>%
+  filter(!is.na(minutes), minutes > 0) %>%
+  group_by(origin, cause) %>%
+  summarise(total_minutes = sum(minutes), .groups = "drop")
+
+ggplot(causes_df, aes(x = origin, y = total_minutes, fill = cause)) +
+  geom_col(position = "fill") + # "fill" scales every bar to 100% for fair comparison
+  scale_y_continuous(labels = label_percent()) +
+  labs(
+    title = "Share of Total Delay Minutes by Cause and Origin Airport",
+    x = "Origin Airport",
+    y = "Share of Delay Minutes",
+    fill = "Delay Cause"
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5)
+  )
+
+
+```
+
+# weekdays and delay rate 
+
+```{r}
+heatmap_df <- data %>%
+  filter(!is.na(is_delayed), !is.na(weekday), !is.na(departure_period)) %>%
+  group_by(weekday, departure_period) %>%
+  summarise(delay_rate = mean(is_delayed), .groups = "drop")
+
+ggplot(heatmap_df, aes(x = weekday, y = departure_period, fill = delay_rate)) +
+  geom_tile(color = "white", linewidth = 0.8) +
+  geom_text(aes(label = percent(delay_rate, accuracy = 1)), size = 3.5) +
+  scale_fill_gradient(low = "#f7fbff", high = "#cb181d", labels = label_percent()) +
+  labs(
+    title = "Flight Delay Rate by Day of Week and Departure Period",
+    x = "Day of Week",
+    y = "Departure Period",
+    fill = "Delay Rate"
+  ) +
+  theme_minimal()
+```
+
+
+
+```{r}
+ggplot(data, aes(x = departure_delay, y = arrival_delay)) +
+  geom_point(alpha = 0.1, size = 1, color = "steelblue") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "darkred", linewidth = 0.8) +
+  coord_cartesian(xlim = c(-15, 180), ylim = c(-30, 180)) +
+  labs(
+    title = "Departure Delay vs. Arrival Delay",
+    subtitle = "Points below the red dashed line recovered time in flight",
+    x = "Departure Delay (minutes)",
+    y = "Arrival Delay (minutes)"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+m3 <- lm(
+  is_delayed ~ 
+    # 1. Non-linear ground congestion (delays accelerate sharply at high taxi_out)
+    poly(taxi_out, 2, raw = TRUE) + 
+    taxi_in +
+    
+    # 2. 3-way interaction you explored earlier
+    holiday * departure_period * origin +
+    
+    # 3. Seasonal interaction with ground congestion (e.g., winter de-icing slows taxi_out)
+    taxi_out:season +
+    
+    # 4. Operational controls
+    season +
+    airline +
+    distance +
+    weekday,
+  data = data
+)
+
+summary(m3)
+```
+
+```{r}
+# Fit the complex logistic regression
+m3_logit <- glm(
+  is_delayed ~ 
+    poly(taxi_out, 2, raw = TRUE) + 
+    taxi_in +
+    holiday * departure_period * origin +
+    taxi_out:season +
+    season +
+    airline +
+    distance +
+    weekday,
+  data = data,
+  family = binomial(link = "logit")
+)
+
+summary(m3_logit)
+```
+
+```{r}
+library(dplyr)
+
+# 1. Predict on the log-odds ("link") scale with standard errors
+preds_link <- predict(m3_logit, newdata = data, type = "link", se.fit = TRUE)
+
+# 2. Convert predictions and 95% confidence bounds to probabilities via plogis()
+data_with_preds <- data %>%
+  mutate(
+    pred_prob = plogis(preds_link$fit),                        # Predicted probability (0 to 1)
+    ci_lower  = plogis(preds_link$fit - 1.96 * preds_link$se.fit), # Lower 95% CI
+    ci_upper  = plogis(preds_link$fit + 1.96 * preds_link$se.fit), # Upper 95% CI
+    ci_width  = ci_upper - ci_lower                            # Total uncertainty span
+  )
+
+# Inspect the predictions alongside actual outcomes
+data_with_preds %>%
+  select(origin, airline, departure_period, holiday, is_delayed, pred_prob, ci_lower, ci_upper) %>%
+  head(10)
+```
+
+
 
 
 ## 6.2 Arrival Delay Model
