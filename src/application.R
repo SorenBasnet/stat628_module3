@@ -890,6 +890,118 @@ outcome_panel_ui <- function(pred, verb, plot_ui_id) {
   )
 }
 
+# Predict all 24 departure-hour options while preserving the user's flight date
+# and scheduled block duration. The arrival clock wraps past midnight as needed.
+sweep_24h_predictions <- function(details) {
+  dep_hhmm <- parse_hhmm(details$dep_time)
+  arr_hhmm <- parse_hhmm(details$arr_time)
+  validate(
+    need(!is.na(dep_hhmm), "Enter a valid departure time to compare hours."),
+    need(!is.na(arr_hhmm), "Enter a valid arrival time to compare hours."),
+    need(!is.na(as.Date(details$flight_date)), "Choose a flight date to compare hours.")
+  )
+
+  dep_hour <- to_hour(dep_hhmm)
+  arr_hour <- to_hour(arr_hhmm)
+  block_duration <- (arr_hour - dep_hour) %% 24
+  if (block_duration == 0) block_duration <- 2.5
+
+  hours <- 0:23
+  grid_df <- bind_rows(lapply(hours, function(hour) {
+    make_flight_row(
+      details$airline,
+      details$origin,
+      details$destination,
+      as.Date(details$flight_date),
+      hour * 100,
+      ((hour + block_duration) %% 24) * 100
+    )
+  }))
+
+  dep <- predict_saved(dep_models, grid_df)
+  arr <- predict_saved(arrival_models, grid_df)
+  cancel <- if (!is.null(cancel_models)) {
+    predict_cancel(cancel_models, grid_df)$p_cancel
+  } else {
+    rep(NA_real_, length(hours))
+  }
+
+  tibble(
+    hour = hours,
+    time_label = sprintf("%02d:00", hours),
+    dep_p_on_time = dep$p_on_time,
+    dep_q50 = dep$q50,
+    arr_p_on_time = arr$p_on_time,
+    arr_q50 = arr$q50,
+    arr_q05 = arr$q05,
+    arr_q95 = arr$q95,
+    p_cancel = cancel
+  )
+}
+
+time_of_day_plotly <- function(pred, selected_hour) {
+  daytime <- pred %>% filter(hour >= 5, hour <= 22)
+  best_pool <- if (nrow(daytime)) daytime else pred
+  best_row <- best_pool[which.max(best_pool$arr_p_on_time), , drop = FALSE]
+  selected_row <- pred[pred$hour == selected_hour, , drop = FALSE]
+
+  hover <- sprintf(
+    paste0(
+      "<b>Departure Time: %s</b>",
+      "<br>On-Time Arrival Chance: %.1f%%",
+      "<br>Estimated Arrival Delay: %s",
+      "<br>On-Time Departure Chance: %.1f%%",
+      "<br>Cancellation Risk: %s"
+    ),
+    pred$time_label,
+    100 * pred$arr_p_on_time,
+    vapply(pred$arr_q50, minutes_words, character(1)),
+    100 * pred$dep_p_on_time,
+    ifelse(is.finite(pred$p_cancel), pct_text(pred$p_cancel), "Unavailable")
+  )
+
+  plot_ly(pred, x = ~hour) |>
+    add_trace(
+      y = ~I(100 * arr_p_on_time),
+      type = "scatter", mode = "lines+markers", name = "On-time arrival",
+      line = list(color = "#2463A6", width = 3, shape = "spline"),
+      fill = "tozeroy", fillcolor = "rgba(36, 99, 166, 0.12)",
+      text = hover, hoverinfo = "text"
+    ) |>
+    add_markers(
+      x = selected_row$hour, y = 100 * selected_row$arr_p_on_time,
+      name = "Your flight", marker = list(size = 13, color = "#183153", symbol = "diamond"),
+      text = hover[selected_row$hour + 1], hoverinfo = "text"
+    ) |>
+    add_markers(
+      x = best_row$hour, y = 100 * best_row$arr_p_on_time,
+      name = "Best window", marker = list(size = 14, color = "#15803D", symbol = "star"),
+      text = hover[best_row$hour + 1], hoverinfo = "text"
+    ) |>
+    layout(
+      xaxis = list(
+        title = "Departure time",
+        tickmode = "array", tickvals = 0:23, ticktext = pred$time_label,
+        range = c(-0.5, 23.5), gridcolor = "#f1f5f9"
+      ),
+      yaxis = list(title = "On-Time Arrival Probability (%)", rangemode = "tozero", gridcolor = "#f1f5f9"),
+      shapes = list(list(
+        type = "line", x0 = selected_hour, x1 = selected_hour,
+        y0 = 0, y1 = 1, yref = "paper",
+        line = list(color = "#183153", dash = "dash", width = 1.5)
+      )),
+      annotations = list(
+        list(x = selected_hour, y = 1, yref = "paper", text = "Your flight", showarrow = FALSE,
+             yanchor = "bottom", font = list(color = "#183153")),
+        list(x = best_row$hour, y = 100 * best_row$arr_p_on_time, text = "Best window",
+             showarrow = TRUE, arrowhead = 2, ax = 0, ay = -35, font = list(color = "#15803D"))
+      ),
+      hovermode = "closest", showlegend = FALSE,
+      margin = list(t = 35, b = 55, l = 55, r = 20)
+    ) |>
+    config(displayModeBar = FALSE)
+}
+
 # Interactive plot: this flight's cancellation probability and its 95%
 # confidence interval, compared with the average over all flights. Same
 # style as the departure and arrival plots.
@@ -1254,6 +1366,10 @@ ui <- page_sidebar(
             )
           )
         )
+      ),
+      nav_panel(
+        "Best time to fly",
+        card(card_body(uiOutput("best_time_ui")))
       )
     )
   ),
@@ -1444,6 +1560,67 @@ server <- function(input, output, session) {
   })
 
   output$cancel_plot <- renderPlotly(cancel_plotly(cancel_pred(), cancel_average))
+
+  sweep_pred <- reactive({
+    sweep_24h_predictions(user_flight_details())
+  })
+
+  output$best_time_ui <- renderUI({
+    pred <- sweep_pred()
+    details <- user_flight_details()
+    selected_hour <- to_hour(parse_hhmm(details$dep_time))
+    selected_index <- which.min(abs(pred$hour - selected_hour))
+    daytime <- pred %>% filter(hour >= 5, hour <= 22)
+    best_pool <- if (nrow(daytime)) daytime else pred
+    best_index <- which.max(best_pool$arr_p_on_time)
+    best <- best_pool[best_index, , drop = FALSE]
+    selected <- pred[selected_index, , drop = FALSE]
+    gain_pp <- 100 * (best$arr_p_on_time - selected$arr_p_on_time)
+
+    daytime_pool <- pred %>% filter(hour >= 5, hour <= 16)
+    best_day <- if (nrow(daytime_pool)) daytime_pool[which.max(daytime_pool$arr_p_on_time), , drop = FALSE] else best
+    worst <- pred[which.min(pred$arr_p_on_time), , drop = FALSE]
+    swing <- max(pred$arr_p_on_time) - min(pred$arr_p_on_time)
+
+    tagList(
+      layout_columns(
+        col_widths = c(6, 6),
+        div(
+          class = "headline-block",
+          h5("Your Selected Departure"),
+          div(details$dep_time, class = "big-text"),
+          big_number(sprintf("%.0f%% on time", 100 * selected$arr_p_on_time)),
+          small_text(sprintf("Estimated arrival: %s", minutes_words(selected$arr_q50)))
+        ),
+        div(
+          class = "headline-block headline-right",
+          h5("Optimal Departure Window"),
+          div(best$time_label, class = "big-text"),
+          big_number(sprintf("%.0f%% on time", 100 * best$arr_p_on_time)),
+          small_text(sprintf("%.1f percentage-point gain over your selected time", gain_pp))
+        )
+      ),
+      hr(),
+      h5("On-time arrival chance by departure hour"),
+      plotlyOutput("time_of_day_plot", height = "320px"),
+      hr(),
+      layout_columns(
+        col_widths = c(4, 4, 4),
+        small_text(strong("Best daytime option"), br(), best_day$time_label,
+                   " — ", sprintf("%.0f%% on time", 100 * best_day$arr_p_on_time)),
+        small_text(strong("Lowest on-time window"), br(), worst$time_label,
+                   " — ", sprintf("%.0f%% on time", 100 * worst$arr_p_on_time)),
+        small_text(strong("Daily swing"), br(), sprintf("%.1f percentage points", 100 * swing),
+                   " between the best and worst hours.")
+      )
+    )
+  })
+
+  output$time_of_day_plot <- renderPlotly({
+    pred <- sweep_pred()
+    selected_hour <- as.integer(to_hour(parse_hhmm(user_flight_details()$dep_time)))
+    time_of_day_plotly(pred, selected_hour)
+  })
 
 
   # ------------------------------------------------------------------
