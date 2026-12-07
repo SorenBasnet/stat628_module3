@@ -4,7 +4,6 @@ library(tidyverse)
 library(readr)
 library(bslib)
 library(plotly)
-library(xgboost)
 library(broom)
 
 # ====================================================================
@@ -104,34 +103,17 @@ dep_models <- readRDS(dep_model_path)
 arrival_models <- readRDS(arr_model_path)
 
 # --------------------------------------------------------------------
-# Load the saved holiday-aware cancellation model bundle. This only
-# deserializes the fitted model; the application never retrains it.
+# Cancellation model: logistic regression saved by cancellation_model.Rmd
+# (coefficients and a date-clustered covariance matrix; no data inside).
 # --------------------------------------------------------------------
-cancellation_bundle_path <- file.path(model_dir, "cancellation_model_bundle.rds")
-cancellation_bundle <- if (file.exists(cancellation_bundle_path)) {
-  readRDS(cancellation_bundle_path)
-} else {
-  NULL
-}
+cancel_model_path <- file.path(model_dir, "cancellation_models.rds")
+cancel_models <- if (file.exists(cancel_model_path)) readRDS(cancel_model_path) else NULL
 
-# Precompute route summaries and taxi tables once at startup.
+# Average cancellation rate over all flights in the data, shown for context.
+cancel_average <- if (!is.null(data)) mean(data$cancelled == 1, na.rm = TRUE) else NA_real_
+
+# Precompute taxi tables once at startup.
 if (!is.null(data)) {
-  # Route distance lookup.
-  route_stats_lookup <- data %>%
-    group_by(origin, destination) %>%
-    summarise(
-      med_distance = if ("distance" %in% names(data)) {
-        median(distance, na.rm = TRUE)
-      } else {
-        1000
-      },
-      .groups = "drop"
-    )
-  
-  route_stats_lookup$med_distance[
-    !is.finite(route_stats_lookup$med_distance)
-  ] <- 1000
-  
   # Taxi analysis data.
   taxi_clean <- data %>%
     filter(cancelled == 0) %>%
@@ -282,44 +264,9 @@ if (!is.null(data)) {
   
 } else {
   
-  route_stats_lookup <- NULL
   taxi_clean <- NULL
   taxi_cache <- NULL
 }
-
-# --------------------------------------------------------------------
-# Prebuild saved cancellation model metrics and importance plot.
-# --------------------------------------------------------------------
-
-cancellation_metrics_df <- NULL
-cancellation_imp_plot <- NULL
-
-if (!is.null(cancellation_bundle)) {
-  cancellation_metrics_df <- cancellation_bundle$validation
-  importance_data <- tryCatch(
-    xgb.importance(model = cancellation_bundle$model),
-    error = function(e) NULL
-  )
-  
-  if (!is.null(importance_data) &&
-      nrow(importance_data) > 0) {
-    
-    cancellation_imp_plot <- ggplot(
-      head(importance_data, 12),
-      aes(x = reorder(Feature, Gain), y = Gain)
-    ) +
-      geom_col(fill = "#2463A6", width = 0.7) +
-      coord_flip() +
-      labs(
-        title = "Top Cancellation Predictors (XGBoost Gain)",
-        x = NULL,
-        y = "Relative Gain"
-      ) +
-      theme_minimal(base_size = 12) +
-      theme(plot.title = element_text(face = "bold"))
-  }
-}
-
 
 # ====================================================================
 # 2. HELPER FUNCTIONS
@@ -393,10 +340,6 @@ holiday_period_for <- function(date) {
   
   "No"
 }
-
-# The bundle contains its own holiday calendar, feature recipe, imputation,
-# and saved matrix schema. Passing this function app inputs avoids a second,
-# drifting copy of preprocessing code in the Shiny app.
 
 make_flight_row <- function(
     airline,
@@ -505,23 +448,6 @@ estimate_words <- function(m) {
   }
 }
 
-flight_label <- function(details) {
-  
-  hhmm_text <- function(x) {
-    sprintf("%02d:%02d", x %/% 100, x %% 100)
-  }
-  
-  sprintf(
-    "%s &middot; %s &rarr; %s &middot; %s &middot; %s &rarr; %s",
-    details$airline,
-    details$origin,
-    details$destination,
-    format(as.Date(details$flight_date), "%b %d, %Y"),
-    hhmm_text(parse_hhmm(details$dep_time)),
-    hhmm_text(parse_hhmm(details$arr_time))
-  )
-}
-
 info_icon <- function(text) {
   
   bslib::tooltip(
@@ -536,100 +462,6 @@ info_icon <- function(text) {
     ),
     text,
     placement = "right"
-  )
-}
-
-prediction_ui <- function(pred, verb, holiday, flight) {
-  
-  noun <- if (verb == "depart") "departure" else "arrival"
-  
-  small <- "color: #64748b; font-size: 14px;"
-  
-  disagree <- (
-    pred$p_on_time < 0.5 & pred$q50 < 15
-  ) | (
-    pred$p_on_time > 0.5 & pred$q50 >= 15
-  )
-  
-  tagList(
-    p(
-      strong(HTML(flight)),
-      style = "color: #2463A6;"
-    ),
-    
-    h4(
-      sprintf(
-        "Chance to %s on time: %.0f%%",
-        verb,
-        100 * pred$p_on_time
-      ),
-      style = "margin-bottom: 2px;"
-    ),
-    
-    p(
-      HTML(sprintf(
-        "Estimated range for this chance: %.0f%%&ndash;%.0f%%",
-        100 * pred$p_low,
-        100 * pred$p_high
-      )),
-      info_icon(
-        "This is a 95% confidence interval for the estimated on-time probability."
-      ),
-      HTML(" &middot; On time = less than 15 min late"),
-      style = small
-    ),
-    
-    h4(
-      paste0(
-        "Estimated ",
-        noun,
-        ": ",
-        estimate_words(pred$q50)
-      ),
-      info_icon(sprintf(
-        "This is the predicted median: about half of flights like this %s earlier, half later.",
-        verb
-      )),
-      style = "margin-bottom: 2px;"
-    ),
-    
-    h5(
-      sprintf(
-        "Likely range: %s to %s",
-        minutes_words(pred$q05),
-        minutes_words(pred$q95)
-      ),
-      info_icon(
-        "This is a 90% prediction interval: the predicted 5th to 95th percentiles of the delay."
-      ),
-      style = "margin-bottom: 2px;"
-    ),
-    
-    p(
-      "Estimated to cover about 90% of cases; your flight could still fall outside this range.",
-      style = small
-    ),
-    
-    if (holiday != "No") {
-      p(
-        paste0(
-          "Note: this date is in a holiday period (",
-          holiday,
-          "). Holiday delays vary a lot from year to year, so delays may be longer than predicted."
-        ),
-        style = "color: #B45309;"
-      )
-    },
-    
-    if (disagree) {
-      p(
-        sprintf(
-          "The on-time chance and estimated %s above disagree for this flight. Please treat these results with caution.",
-          noun
-        ),
-        style = "color: #B45309;"
-      )
-    }
   )
 }
 
@@ -941,131 +773,322 @@ interval_plotly <- function(pred, label) {
     config(displayModeBar = FALSE)
 }
 
+# ====================================================================
+# 2b. HELPERS FOR THE NEW LAYOUT
+# ====================================================================
+
+airport_names <- c(
+  ATL = "Atlanta", DFW = "Dallas-Fort Worth", ORD = "Chicago O'Hare",
+  DEN = "Denver", LAX = "Los Angeles", JFK = "New York JFK",
+  MCO = "Orlando", LAS = "Las Vegas", MIA = "Miami", SFO = "San Francisco"
+)
+airport_choices <- setNames(names(airport_names), paste(names(airport_names), airport_names))
+
+airline_names <- c(AA = "American Airlines", DL = "Delta Air Lines", UA = "United Airlines")
+
+holiday_labels <- c(
+  "Labor Day"           = "Labor Day",
+  "Thanksgiving before" = "Thanksgiving period",
+  "Thanksgiving after"  = "Thanksgiving period",
+  "Christmas before"    = "Christmas period",
+  "Christmas after"     = "Christmas period"
+)
+
+hhmm_text <- function(x) sprintf("%02d:%02d", x %/% 100, x %% 100)
+
+# Probability of cancellation with a 95% confidence interval.
+predict_cancel <- function(mod, newdata) {
+  mf  <- model.frame(mod$terms, newdata, xlev = mod$xlevels)
+  X   <- model.matrix(mod$terms, mf, contrasts.arg = mod$contrasts)
+  eta <- unname(drop(X %*% mod$coef_prob))
+  se  <- sqrt(rowSums((X %*% mod$vcov_prob) * X))
+  tibble(
+    p_cancel = plogis(eta),
+    p_low    = plogis(eta - qnorm(0.975) * se),
+    p_high   = plogis(eta + qnorm(0.975) * se)
+  )
+}
+
+pct_text <- function(p) {
+  sprintf("%.1f%%", 100 * p)
+}
+
+big_number <- function(text) {
+  div(text, class = "big-number")
+}
+
+small_text <- function(...) {
+  p(..., class = "small-muted")
+}
+
+# Departure or arrival tab: two headline numbers, a caution line, the
+# interval plot and a collapsible explanation.
+outcome_panel_ui <- function(pred, verb, plot_ui_id) {
+
+  noun <- if (verb == "depart") "departure" else "arrival"
+  ing  <- if (verb == "depart") "departing" else "arriving"
+
+  disagree <- (pred$p_on_time < 0.5 & pred$q50 < 15) |
+    (pred$p_on_time > 0.5 & pred$q50 >= 15)
+
+  tagList(
+    layout_columns(
+      col_widths = c(6, 6),
+      div(
+        class = "headline-block",
+        h5(sprintf("Chance of %s on time", ing)),
+        big_number(sprintf("%.0f%%", 100 * pred$p_on_time)),
+        small_text(
+          HTML(sprintf("Estimated range: %.0f%%&ndash;%.0f%%", 100 * pred$p_low, 100 * pred$p_high)),
+          info_icon("This is a 95% confidence interval for the estimated on-time probability.")
+        ),
+        small_text("On time = less than 15 min late")
+      ),
+      div(
+        class = "headline-block headline-right",
+        h5(paste("Estimated", noun)),
+        div({ w <- estimate_words(pred$q50); paste0(toupper(substr(w, 1, 1)), substring(w, 2)) }, class = "big-text"),
+        small_text(
+          sprintf("Likely range: %s to %s", minutes_words(pred$q05), minutes_words(pred$q95)),
+          info_icon("This is a 90% prediction interval: the predicted 5th to 95th percentiles of the delay.")
+        )
+      )
+    ),
+
+    if (disagree) {
+      p(
+        class = "caution-text",
+        "Results less certain for this flight",
+        info_icon(sprintf(
+          "The on-time chance and the estimated %s point in different directions for this flight, so treat both with caution.",
+          noun
+        ))
+      )
+    },
+
+    hr(),
+    h5(sprintf("How much could %s vary?", noun)),
+    uiOutput(plot_ui_id),
+
+    accordion(
+      open = FALSE,
+      accordion_panel(
+        "How to interpret these estimates",
+        icon = icon("circle-question"),
+        tags$ul(
+          tags$li(sprintf(
+            "Chance of %s on time: the estimated probability that the flight %ss less than 15 minutes after its scheduled time. The range next to it is a 95%% confidence interval: it shows how precisely we estimate this chance, not where your flight will land.",
+            ing, verb
+          )),
+          tags$li(sprintf(
+            "Estimated %s: the predicted median, so about half of similar flights %s earlier and half later.",
+            noun, verb
+          )),
+          tags$li(sprintf(
+            "Likely range: the predicted 5th to 95th percentiles of the delay. About 90%% of similar flights %s within it, but individual flights can fall outside, especially on days with bad weather.",
+            verb
+          )),
+          tags$li("These are estimates from flights in September to December of 2023 to 2025, not live flight status.")
+        )
+      )
+    )
+  )
+}
+
+# Interactive plot: this flight's cancellation probability and its 95%
+# confidence interval, compared with the average over all flights. Same
+# style as the departure and arrival plots.
+cancel_plotly <- function(pred, average) {
+
+  p  <- 100 * pred$p_cancel
+  lo <- 100 * pred$p_low
+  hi <- 100 * pred$p_high
+  avg <- 100 * average
+  fmt <- function(x) sprintf("%.1f%%", x)
+
+  x_max <- max(hi, if (is.finite(avg)) avg else 0) * 1.25
+  grid <- seq(lo, hi, length.out = 40)
+  # leave out points next to the dots, so their own hover labels show there
+  grid <- grid[abs(grid - p) > 0.03 * (hi - lo) + 0.004 * x_max & abs(grid - lo) > 0.004 * x_max & abs(grid - hi) > 0.004 * x_max]
+
+  shapes <- list(list(
+    type = "line", x0 = lo, x1 = hi, y0 = 1, y1 = 1, yref = "y", layer = "below",
+    line = list(color = "#F5B7B1", width = 18)
+  ))
+  notes <- list(
+    list(x = p, y = 1.33, text = paste0("<b>Estimated: ", fmt(p), "</b>"), showarrow = FALSE,
+         font = list(color = "#7F1D1D", size = 15), bgcolor = "white"),
+    list(x = lo, y = 0.66, text = fmt(lo), showarrow = FALSE, font = list(color = "#B91C1C", size = 13)),
+    list(x = hi, y = 0.66, text = fmt(hi), showarrow = FALSE, font = list(color = "#B91C1C", size = 13))
+  )
+  if (is.finite(avg)) {
+    shapes <- c(shapes, list(list(
+      type = "line", x0 = avg, x1 = avg, y0 = 0.5, y1 = 1.7, yref = "y",
+      line = list(color = "grey", dash = "dash", width = 1.5)
+    )))
+    notes <- c(notes, list(list(
+      x = avg, y = 1.62, text = paste(" average of all flights:", fmt(avg)), showarrow = FALSE,
+      xanchor = "left", font = list(color = "grey", size = 13)
+    )))
+  }
+
+  plot_ly() |>
+    add_markers(
+      x = grid, y = rep(1, length(grid)),
+      marker = list(size = 14, opacity = 0),
+      hoverlabel = list(bgcolor = "white", bordercolor = "#F5B7B1", font = list(color = "#7F1D1D")),
+      hoverinfo = "text",
+      text = "Within the 95% confidence interval<br>for this flight's cancellation chance"
+    ) |>
+    add_markers(
+      x = c(lo, p, hi), y = c(1, 1, 1),
+      marker = list(size = c(11, 20, 11), color = c("#B91C1C", "#7F1D1D", "#B91C1C"), line = list(width = 0)),
+      hoverlabel = list(bgcolor = "#7F1D1D", font = list(color = "white")),
+      hoverinfo = "text",
+      text = c(
+        sprintf("<b>%s</b><br>Lower end of the 95%% confidence interval", fmt(lo)),
+        sprintf("<b>Estimated: %s</b><br>About %d in %d flights like this are cancelled", fmt(p), 1L, as.integer(round(100 / p))),
+        sprintf("<b>%s</b><br>Upper end of the 95%% confidence interval", fmt(hi))
+      )
+    ) |>
+    layout(
+      shapes = shapes,
+      annotations = notes,
+      xaxis = list(
+        title = "Chance of cancellation (%). Red bar: 95% confidence interval; dashed line: average of all flights",
+        range = c(0, x_max), ticksuffix = "%", zeroline = FALSE, showgrid = FALSE
+      ),
+      yaxis = list(visible = FALSE, range = c(0.5, 1.7), fixedrange = TRUE),
+      showlegend = FALSE, hovermode = "closest",
+      margin = list(t = 10, b = 50, l = 20, r = 20)
+    ) |>
+    config(displayModeBar = FALSE)
+}
+
+app_css <- "
+.big-number { font-size: 3rem; font-weight: 700; color: #2463A6; line-height: 1.1; margin: 4px 0 6px; }
+.big-text { font-size: 2.1rem; font-weight: 700; color: #183153; line-height: 1.15; margin: 4px 0 6px; }
+.small-muted { color: #64748b; font-size: 14px; margin-bottom: 4px; }
+.caution-text { color: #B45309; margin-top: 10px; margin-bottom: 0; }
+.headline-right { border-left: 1px solid #e2e8f0; padding-left: 24px; }
+.flight-title { font-size: 1.5rem; font-weight: 700; color: #183153; margin: 0; }
+.flight-sub { color: #64748b; font-size: 1rem; margin: 2px 0 0; }
+.holiday-badge { display: inline-block; background: #FEF3C7; color: #92400E; border-radius: 6px;
+                 padding: 2px 10px; font-size: 13px; font-weight: 600; margin-left: 10px; vertical-align: middle; }
+.input-error { color: #B91C1C; font-size: 13px; margin-top: -8px; margin-bottom: 8px; }
+.app-title { font-weight: 700; color: #183153; margin: 0; }
+.app-subtitle { color: #64748b; margin: 0; font-size: 15px; }
+.bslib-sidebar-layout > .sidebar { background: #ffffff; }
+.nav-underline .nav-link { color: #475569; }
+.nav-underline .nav-link.active { color: #2463A6; font-weight: 600; }
+.navbar, .bslib-page-title { padding-left: 16px; background-color: #ffffff !important; border-bottom: 1px solid #e2e8f0; }
+.bslib-page-title .app-subtitle { color: #64748b !important; }
+.bslib-page-title .app-title { color: #183153 !important; }
+"
+
 
 # ====================================================================
 # 3. UI
 # ====================================================================
 
-ui <- page_fluid(
-  
-  theme = bs_theme(
-    version = 5,
-    bootswatch = "flatly",
-    primary = "#2463A6"
-  ),
-  
-  div(
-    style = "padding: 30px 0 20px 0;",
-    h1(
-      "Flight Info Desk",
-      style = "font-weight: 700; color: #183153;"
-    ),
-    p(
-      "Check history, trend and prediction for your flight.",
-      style = "color: #64748b; font-size: 16px;"
+ui <- page_sidebar(
+
+  theme = bs_theme(version = 5, bootswatch = "flatly", primary = "#2463A6"),
+
+  title = div(
+    style = "display: flex; align-items: center; gap: 14px; padding: 6px 0;",
+    icon("plane", style = "font-size: 1.8rem; color: #183153;"),
+    div(
+      h3("Flight Info Desk", class = "app-title"),
+      p("Plan your flight with a clearer view of uncertainty", class = "app-subtitle")
     )
   ),
-  
-  card(
-    card_header(
-      h4(
-        "Flight Information",
-        style = "margin: 0; font-weight: 600;"
-      )
+
+  sidebar = sidebar(
+    width = 320,
+    tags$head(tags$style(HTML(app_css))),
+    h4("Your flight", style = "font-weight: 700; color: #183153;"),
+    selectInput("carrier", "Airline", choices = setNames(names(airline_names), airline_names)),
+    selectInput("origin", "From", choices = airport_choices, selected = "ATL"),
+    selectInput("dest", "To", choices = airport_choices, selected = "LAX"),
+    uiOutput("route_error"),
+    dateInput("flight_date", "Departure date", value = as.Date("2025-12-15"), format = "M d, yyyy"),
+    layout_columns(
+      col_widths = c(6, 6),
+      textInput("dep_time", "Departure time", value = "08:30", placeholder = "HH:MM"),
+      textInput("arr_time", "Arrival time", value = "11:45", placeholder = "HH:MM")
     ),
-    
-    card_body(
-      
-      layout_columns(
-        selectInput(
-          "carrier",
-          "Airline Carrier",
-          choices = c(
-            "American Airlines" = "AA",
-            "Delta Air Lines" = "DL",
-            "United Airlines" = "UA"
+    uiOutput("time_error"),
+    p("Times are local to each airport (HH:MM, 24-hour).", class = "small-muted"),
+    actionButton("submit", "Analyze my flight", class = "btn-primary btn-lg w-100"),
+    hr(),
+    p("Historical estimates, not live flight status.", class = "small-muted")
+  ),
+
+  conditionalPanel(
+    condition = "output.show_results == true",
+    card(card_body(uiOutput("flight_summary"))),
+    navset_underline(
+      id = "result_tab",
+      nav_panel(
+        "Cancellation",
+        card(card_body(uiOutput("cancellation_prediction_ui")))
+      ),
+      nav_panel(
+        "Departure",
+        card(card_body(uiOutput("departure_prediction")))
+      ),
+      nav_panel(
+        "Arrival",
+        card(card_body(uiOutput("arrival_prediction")))
+      ),
+      nav_panel(
+        "Taxi time",
+        card(
+          card_body(
+            uiOutput("taxi_scope_header"),
+            layout_columns(
+              plotOutput("taxi_out_delay_plot", height = "280px"),
+              plotOutput("taxi_in_delay_plot", height = "280px"),
+              col_widths = c(6, 6)
+            ),
+            hr(),
+            h5("Taxi duration summary statistics", style = "font-weight: 600;"),
+            tableOutput("taxi_summary_table")
           )
         ),
-        
-        selectInput(
-          "origin",
-          "Origin Airport",
-          choices = list_of_airports
-        ),
-        
-        selectInput(
-          "dest",
-          "Destination Airport",
-          choices = list_of_airports,
-          selected = "LAX"
-        ),
-        
-        col_widths = c(4, 4, 4)
-      ),
-      
-      hr(),
-      
-      layout_columns(
-        dateInput(
-          "flight_date",
-          "Departure Date",
-          value = as.Date("2025-12-15")
-        ),
-        
-        textInput(
-          "dep_time",
-          "Scheduled Departure (local time at origin, HH:MM)",
-          value = "08:30"
-        ),
-        
-        textInput(
-          "arr_time",
-          "Scheduled Arrival (local time at destination, HH:MM)",
-          value = "11:45"
-        ),
-        
-        col_widths = c(4, 4, 4)
-      ),
-      
-      hr(),
-      
-      h5(
-        "ANALYTICAL MODULE",
-        style = "font-weight: 700; color: #2463A6;"
-      ),
-      
-      selectInput(
-        "analysis_type",
-        "Select Analysis",
-        choices = c(
-          "Flight Cancellation Prediction" = "cancellation",
-          "Departure Delay Analysis" = "departure",
-          "Arrival Delay Analysis" = "arrival",
-          "Taxi Time & Delay Analysis" = "taxi"
-        ),
-        selected = "cancellation"
-      ),
-      
-      p(
-        "Select the type of flight analysis you want to perform.",
-        style = "color: #64748b; font-size: 13px;"
-      ),
-      
-      div(
-        style = "margin-top: 15px; text-align: center;",
-        actionButton(
-          "submit",
-          "Analyze My Flight",
-          class = "btn-primary btn-lg"
+        card(
+          card_header("Multiple linear regression: taxi duration vs. flight delays"),
+          card_body(
+            p(
+              paste(
+                "Estimated delay change (in minutes) per additional minute of",
+                "taxi-out or taxi-in time, with 95% confidence intervals:"
+              ),
+              class = "small-muted"
+            ),
+            h6("Regression coefficients", style = "font-weight: 600; margin-top: 10px;"),
+            tableOutput("taxi_uncertainty_table"),
+            hr(),
+            h6("Model fit statistics", style = "font-weight: 600;"),
+            tableOutput("taxi_fit_table")
+          )
         )
       )
     )
   ),
-  
+
   conditionalPanel(
-    condition = "output.show_results == true",
-    br(),
-    uiOutput("analysis_results")
+    condition = "output.show_results != true",
+    card(
+      card_body(
+        h4("Enter your flight and select Analyze my flight", style = "color: #183153;"),
+        p(
+          "You will see the chance that your flight leaves and arrives on time, how early or late it is likely to be, its chance of cancellation, and typical taxi times.",
+          class = "small-muted"
+        )
+      )
+    )
   )
 )
 
@@ -1075,219 +1098,50 @@ ui <- page_fluid(
 # ====================================================================
 
 server <- function(input, output, session) {
-  
-  user_flight_details <- eventReactive(input$submit, {
-    dep_hhmm <- parse_hhmm(input$dep_time)
-    arr_hhmm <- parse_hhmm(input$arr_time)
-    route_row <- NULL
-    if (!is.null(data)) {
-      route_row <- data %>%
-        filter(airline == input$carrier,
-               origin == input$origin,
-               destination == input$dest) %>%
-        summarise(
-          scheduled_duration = median(scheduled_duration, na.rm = TRUE),
-          distance = median(distance, na.rm = TRUE),
-          .groups = "drop"
-        )
-    }
-    dep_min <- ((dep_hhmm %/% 100) * 60 + dep_hhmm %% 100) %% 1440
-    arr_min <- ((arr_hhmm %/% 100) * 60 + arr_hhmm %% 100) %% 1440
-    route_duration <- if (!is.null(route_row) && is.finite(route_row$scheduled_duration)) {
-      route_row$scheduled_duration
-    } else {
-      (arr_min - dep_min) %% 1440
-    }
-    route_distance <- if (!is.null(route_row) && is.finite(route_row$distance)) {
-      route_row$distance
-    } else {
-      1000
-    }
 
+  # Inline input checks, shown as soon as the user types.
+  output$time_error <- renderUI({
+    bad <- c(
+      if (is.na(parse_hhmm(input$dep_time))) "departure",
+      if (is.na(parse_hhmm(input$arr_time))) "arrival"
+    )
+    if (length(bad)) {
+      div(class = "input-error", sprintf("Enter the %s time as HH:MM, for example 08:30.", paste(bad, collapse = " and ")))
+    }
+  })
+
+  output$route_error <- renderUI({
+    if (identical(input$origin, input$dest)) {
+      div(class = "input-error", "Choose different departure and arrival airports.")
+    }
+  })
+
+  user_flight_details <- eventReactive(input$submit, {
     data.frame(
       airline = input$carrier,
       origin = input$origin,
       destination = input$dest,
-      flight_date = if (length(input$flight_date) == 1) {
-        input$flight_date
-      } else {
-        as.Date(NA)
-      },
+      flight_date = if (length(input$flight_date) == 1) input$flight_date else as.Date(NA),
       dep_time = input$dep_time,
       arr_time = input$arr_time,
-      scheduled_departure_time = dep_hhmm,
-      scheduled_arrival_time = arr_hhmm,
-      scheduled_duration = route_duration,
-      distance = route_distance,
-      origin_hub = input$origin %in% hub_lookup[[input$carrier]],
-      destination_hub = input$dest %in% hub_lookup[[input$carrier]],
-      analysis_type = input$analysis_type,
       stringsAsFactors = FALSE
     )
   })
-  
-  # ------------------------------------------------------------------
-  # 01. Cancellation prediction
-  # ------------------------------------------------------------------
-  
-  output$cancellation_prediction_ui <- renderUI({
-    
-    req(user_flight_details())
-    
-    details <- user_flight_details()
-    
-    validate(
-      need(
-        !is.null(cancellation_bundle),
-        "Saved holiday-aware cancellation model not found in models/."
-      ),
-      need(
-        is.function(cancellation_bundle$predict),
-        "The saved cancellation bundle is missing its prediction function."
-      ),
-      
-      need(
-        details$origin != details$destination,
-        "Please select different Origin and Destination Airports."
-      ),
-      
-      need(
-        !is.na(details$flight_date),
-        "Please enter a valid departure date."
-      ),
-      
-      need(
-        !is.na(parse_hhmm(details$dep_time)),
-        "Please enter departure time as HH:MM."
-      ),
-      
-      need(
-        !is.na(parse_hhmm(details$arr_time)),
-        "Please enter arrival time as HH:MM."
-      )
-    )
-    
-    model_input <- details %>% transmute(
-      date = as.Date(flight_date), airline, origin, destination,
-      scheduled_departure_time, scheduled_arrival_time,
-      scheduled_duration, distance, origin_hub, destination_hub
-    )
-    prediction <- cancellation_bundle$predict(model_input)
-    prob <- prediction$cancellation_probability[[1]]
-    thresh <- cancellation_bundle$threshold
-    is_high_risk <- prediction$cancellation_flag[[1]] == 1L
-    
-    badge_style <- if (is_high_risk) {
-      
-      paste(
-        "background-color: #FEE2E2;",
-        "color: #B91C1C;",
-        "padding: 4px 10px;",
-        "border-radius: 6px;",
-        "font-weight: 600;"
-      )
-      
-    } else {
-      
-      paste(
-        "background-color: #DCFCE7;",
-        "color: #15803D;",
-        "padding: 4px 10px;",
-        "border-radius: 6px;",
-        "font-weight: 600;"
-      )
-    }
-    
-    tagList(
-      
-      h4(
-        sprintf(
-          "Cancellation Risk: %.2f%%",
-          prob * 100
-        ),
-        style = "margin-bottom: 8px;"
-      ),
-      
-      p(
-        span(
-          if (is_high_risk) {
-            "Elevated Risk (Above selected threshold)"
-          } else {
-            "Below selected threshold"
-          },
-          style = badge_style
-        )
-      ),
-      
-      p(
-        sprintf(
-          "Calibration F1 threshold: %.3f",
-          thresh
-        ),
-        style = paste(
-          "color: #64748b;",
-          "font-size: 13px;",
-          "margin-top: 8px;"
-        )
-      )
-    )
-  })
-  
-  output$cancellation_metrics_table <- renderTable({
-    
-    validate(
-      need(
-        !is.null(cancellation_metrics_df),
-        "Validation metrics are missing from the saved cancellation bundle."
-      )
-    )
-    cancellation_metrics_df
-  })
-  output$cancellation_importance_plot <- renderPlot({
-    
-    validate(
-      need(
-        !is.null(cancellation_imp_plot),
-        "Feature importance is missing from the saved cancellation model."
-      )
-    )
-    cancellation_imp_plot
-  })
-  
-  
-  # ------------------------------------------------------------------
-  # 02 & 03. Departure and Arrival Predictions
-  # ------------------------------------------------------------------
-  
+
   flight_row <- reactive({
-    
+
     details <- user_flight_details()
-    
+
     dep_hhmm <- parse_hhmm(details$dep_time)
     arr_hhmm <- parse_hhmm(details$arr_time)
-    
+
     validate(
-      need(
-        !is.na(details$flight_date),
-        "Please choose a departure date."
-      ),
-      
-      need(
-        details$origin != details$destination,
-        "Please choose different origin and destination airports."
-      ),
-      
-      need(
-        !is.na(dep_hhmm),
-        "Please enter the scheduled departure time as HH:MM, e.g. 08:30."
-      ),
-      
-      need(
-        !is.na(arr_hhmm),
-        "Please enter the scheduled arrival time as HH:MM, e.g. 11:45."
-      )
+      need(!is.na(details$flight_date), "Please choose a departure date."),
+      need(details$origin != details$destination, "Please choose different departure and arrival airports."),
+      need(!is.na(dep_hhmm), "Please enter the departure time as HH:MM, for example 08:30."),
+      need(!is.na(arr_hhmm), "Please enter the arrival time as HH:MM, for example 11:45.")
     )
-    
+
     make_flight_row(
       details$airline,
       details$origin,
@@ -1297,90 +1151,121 @@ server <- function(input, output, session) {
       arr_hhmm
     )
   })
-  
-  dep_pred <- reactive(
-    predict_saved(dep_models, flight_row())
-  )
-  
-  arr_pred <- reactive(
-    predict_saved(arrival_models, flight_row())
-  )
-  
-  output$departure_prediction <- renderUI(
-    prediction_ui(
-      dep_pred(),
-      "depart",
-      as.character(flight_row()$holiday_period),
-      flight_label(user_flight_details())
+
+  # ------------------------------------------------------------------
+  # Flight summary card
+  # ------------------------------------------------------------------
+
+  output$flight_summary <- renderUI({
+    details <- user_flight_details()
+    row <- flight_row()
+    holiday <- as.character(row$holiday_period)
+    d <- as.Date(details$flight_date)
+
+    tagList(
+      p(
+        class = "flight-title",
+        HTML(sprintf("%s &middot; %s &rarr; %s", details$airline, details$origin, details$destination)),
+        if (holiday != "No") {
+          bslib::tooltip(
+            span(class = "holiday-badge", holiday_labels[[holiday]]),
+            "Holiday delays vary a lot from year to year, so delays may be longer than predicted."
+          )
+        }
+      ),
+      p(
+        class = "flight-sub",
+        HTML(sprintf(
+          "%s &middot; %s&ndash;%s local time",
+          format(d, "%a, %b %d, %Y"),
+          hhmm_text(parse_hhmm(details$dep_time)),
+          hhmm_text(parse_hhmm(details$arr_time))
+        ))
+      )
     )
-  )
-  
+  })
+
+  # ------------------------------------------------------------------
+  # Departure and arrival
+  # ------------------------------------------------------------------
+
+  dep_pred <- reactive(predict_saved(dep_models, flight_row()))
+  arr_pred <- reactive(predict_saved(arrival_models, flight_row()))
+
+  output$departure_prediction <- renderUI(outcome_panel_ui(dep_pred(), "depart", "departure_plot_ui"))
+  output$arrival_prediction   <- renderUI(outcome_panel_ui(arr_pred(), "arrive", "arrival_plot_ui"))
+
   output$departure_plot_ui <- renderUI(
-    if (interactive_plots) {
-      plotlyOutput(
-        "departure_plotly",
-        height = "240px"
-      )
-    } else {
-      plotOutput(
-        "departure_static",
-        height = "240px"
-      )
-    }
+    if (interactive_plots) plotlyOutput("departure_plotly", height = "240px")
+    else plotOutput("departure_static", height = "240px")
   )
-  
-  output$departure_plotly <- renderPlotly(
-    interval_plotly(
-      dep_pred(),
-      "Departure"
-    )
-  )
-  
-  output$departure_static <- renderPlot(
-    interval_plot(
-      dep_pred(),
-      "Departure"
-    )
-  )
-  
-  output$arrival_prediction <- renderUI(
-    prediction_ui(
-      arr_pred(),
-      "arrive",
-      as.character(flight_row()$holiday_period),
-      flight_label(user_flight_details())
-    )
-  )
-  
+  output$departure_plotly <- renderPlotly(interval_plotly(dep_pred(), "Departure"))
+  output$departure_static <- renderPlot(interval_plot(dep_pred(), "Departure"))
+
   output$arrival_plot_ui <- renderUI(
-    if (interactive_plots) {
-      plotlyOutput(
-        "arrival_plotly",
-        height = "240px"
-      )
+    if (interactive_plots) plotlyOutput("arrival_plotly", height = "240px")
+    else plotOutput("arrival_static", height = "240px")
+  )
+  output$arrival_plotly <- renderPlotly(interval_plotly(arr_pred(), "Arrival"))
+  output$arrival_static <- renderPlot(interval_plot(arr_pred(), "Arrival"))
+
+  # ------------------------------------------------------------------
+  # Cancellation
+  # ------------------------------------------------------------------
+
+  cancel_pred <- reactive({
+    validate(need(!is.null(cancel_models), "Cancellation model not found in models/cancellation_models.rds."))
+    predict_cancel(cancel_models, flight_row())
+  })
+
+  output$cancellation_prediction_ui <- renderUI({
+    pred <- cancel_pred()
+    ratio <- pred$p_cancel / cancel_average
+    compare <- if (!is.finite(ratio)) {
+      NULL
+    } else if (ratio >= 1.15) {
+      sprintf("About %.1f times the average for all flights (%.1f%%).", ratio, 100 * cancel_average)
+    } else if (ratio <= 0.87) {
+      sprintf("Lower than the average for all flights (%.1f%%).", 100 * cancel_average)
     } else {
-      plotOutput(
-        "arrival_static",
-        height = "240px"
-      )
+      sprintf("Close to the average for all flights (%.1f%%).", 100 * cancel_average)
     }
-  )
-  
-  output$arrival_plotly <- renderPlotly(
-    interval_plotly(
-      arr_pred(),
-      "Arrival"
+
+    tagList(
+      layout_columns(
+        col_widths = c(6, 6),
+        div(
+          class = "headline-block",
+          h5("Chance of cancellation"),
+          div(pct_text(pred$p_cancel), class = "big-number", style = "color: #B91C1C;"),
+          small_text(
+            HTML(sprintf("Estimated range: %s&ndash;%s", pct_text(pred$p_low), pct_text(pred$p_high))),
+            info_icon("This is a 95% confidence interval for the estimated cancellation probability.")
+          ),
+          if (!is.null(compare)) small_text(compare)
+        ),
+        div(
+          class = "headline-block headline-right",
+          h5("What drives cancellations"),
+          p(
+            "Cancellations are rare, and most are caused by weather or major disruptions, such as hurricanes or air-traffic restrictions, that cannot be known when you book.",
+            class = "small-muted"
+          ),
+          p(
+            "The estimate reflects the airline, the airports and the scheduled times. Evening flights and flights to or from Dallas-Fort Worth and Orlando had higher cancellation rates.",
+            class = "small-muted"
+          )
+        )
+      ),
+      hr(),
+      h5("This flight compared with the average"),
+      plotlyOutput("cancel_plot", height = "240px")
     )
-  )
-  
-  output$arrival_static <- renderPlot(
-    interval_plot(
-      arr_pred(),
-      "Arrival"
-    )
-  )
-  
-  
+  })
+
+  output$cancel_plot <- renderPlotly(cancel_plotly(cancel_pred(), cancel_average))
+
+
   # ------------------------------------------------------------------
   # 04. Taxi Time & Delay Analysis
   # ------------------------------------------------------------------
@@ -1575,7 +1460,7 @@ server <- function(input, output, session) {
     taxi_bundle()$fit_tbl
   })
   
-  
+
   # ------------------------------------------------------------------
   # Results Panel Visibility & Dynamic Layout
   # ------------------------------------------------------------------
@@ -1595,183 +1480,6 @@ server <- function(input, output, session) {
     "show_results",
     suspendWhenHidden = FALSE
   )
-  
-  output$analysis_results <- renderUI({
-    
-    req(user_flight_details())
-    
-    switch(
-      user_flight_details()$analysis_type,
-      
-      # ..............................................................
-      # Cancellation
-      # ..............................................................
-      
-      cancellation = tagList(
-        
-        layout_columns(
-          card(
-            card_header(
-              "01 | Holiday-Aware Cancellation Prediction"
-            ),
-            
-            card_body(
-              uiOutput("cancellation_prediction_ui"),
-              p(
-                "Uses the saved holiday-aware XGBoost model and its calibration threshold.",
-                style = "color: #64748b; font-size: 13px;"
-              )
-            )
-          ),
-          col_widths = 12
-        ),
-        
-        br(),
-        
-        layout_columns(
-          
-          card(
-            card_header("Top Cancellation Predictors"),
-            
-            card_body(
-              plotOutput(
-                "cancellation_importance_plot",
-                height = "280px"
-              )
-            )
-          ),
-          
-          card(
-            card_header("Forward Validation Metrics"),
-            
-            card_body(
-              tableOutput("cancellation_metrics_table")
-            )
-          ),
-          
-          col_widths = c(7, 5)
-        ),
-        
-        br()
-      ),
-      
-      # ..............................................................
-      # Departure
-      # ..............................................................
-      
-      departure = tagList(
-        
-        card(
-          card_header("02 | Departure Performance"),
-          
-          card_body(
-            uiOutput("departure_prediction")
-          )
-        ),
-        
-        br(),
-        
-        card(
-          card_header("Departure Prediction Uncertainty"),
-          
-          card_body(
-            uiOutput("departure_plot_ui")
-          )
-        )
-      ),
-      
-      # ..............................................................
-      # Arrival
-      # ..............................................................
-      
-      arrival = tagList(
-        
-        card(
-          card_header("03 | Arrival Performance"),
-          
-          card_body(
-            uiOutput("arrival_prediction")
-          )
-        ),
-        
-        br(),
-        
-        card(
-          card_header("Arrival Prediction Uncertainty"),
-          
-          card_body(
-            uiOutput("arrival_plot_ui")
-          )
-        )
-      ),
-      
-      # ..............................................................
-      # Taxi
-      # ..............................................................
-      
-      taxi = tagList(
-        
-        card(
-          card_header("04 | Taxi Time & Delay Diagnostics"),
-          
-          card_body(
-            
-            uiOutput("taxi_scope_header"),
-            
-            layout_columns(
-              plotOutput(
-                "taxi_out_delay_plot",
-                height = "280px"
-              ),
-              
-              plotOutput(
-                "taxi_in_delay_plot",
-                height = "280px"
-              ),
-              
-              col_widths = c(6, 6)
-            ),
-            
-            hr(),
-            
-            h5(
-              "Taxi Duration Summary Statistics",
-              style = "font-weight: 600;"
-            ),
-            
-            tableOutput("taxi_summary_table")
-          )
-        ),
-        
-        br(),
-        
-        card(
-          card_header(
-            "Multiple Linear Regression: Taxi Duration vs. Flight Delays"
-          ),
-          
-          card_body(
-            
-            p(
-              paste(
-                "Estimated delay change (in minutes) per additional minute of",
-                "taxi-out or taxi-in time, with 95% confidence intervals:"
-              ),
-              style = "color: #64748b; font-size: 13px;"
-            ),
-            
-            h6("Regression Coefficients", style = "font-weight: 600; margin-top: 10px;"),
-            tableOutput("taxi_uncertainty_table"),
-            
-            hr(),
-            
-            h6("Model Fit Statistics", style = "font-weight: 600;"),
-            tableOutput("taxi_fit_table")
-          )
-        )
-      )
-    )
-  })
 }
 
 shinyApp(
