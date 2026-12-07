@@ -777,9 +777,13 @@ airport_names <- c(
   DEN = "Denver", LAX = "Los Angeles", JFK = "New York JFK",
   MCO = "Orlando", LAS = "Las Vegas", MIA = "Miami", SFO = "San Francisco"
 )
-airport_choices <- setNames(names(airport_names), paste(names(airport_names), airport_names))
+#airport_choices <- setNames(names(airport_names), paste(names(airport_names), airport_names))
+airport_choices <- setNames(
+  names(airport_names),
+  sprintf("%s (%s)", names(airport_names), airport_names)
+)
 
-airline_names <- c(AA = "American Airlines", DL = "Delta Air Lines", UA = "United Airlines")
+airline_names <- c(AA = "American Airlines (AA)", DL = "Delta Air Lines (DL)", UA = "United Airlines (UA)")
 
 holiday_labels <- c(
   "Labor Day"           = "Labor Day",
@@ -1210,6 +1214,36 @@ body { background: #F4F9FC; color: #162A22; }
 .risk-pill-high { display: inline-block; background: #F5EBE4; color: #7C4422; border: 1px solid #A9714B; border-radius: 8px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
 .taxi-banner { background: linear-gradient(90deg, rgba(145, 229, 246, 0.20) 0%, rgba(247, 238, 127, 0.18) 100%); border: 1px solid #BFE3F4; border-radius: 12px; padding: 14px 18px; margin-bottom: 16px; }
 h3, h4 { color: #214E34; }
+.sticky-flight-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1020;
+  background: rgba(255, 255, 255, 0.96) !important;
+  backdrop-filter: blur(6px);
+  border-bottom: 2px solid #D9EAF4 !important;
+  margin-bottom: 12px;
+}
+.bslib-sidebar-layout,
+.bslib-sidebar-layout > .main,
+.tab-content,
+.tab-pane { overflow: visible !important; }
+
+header.bslib-page-title.navbar {
+  display: flex !important;
+  justify-content: center !important;
+  background: linear-gradient(135deg, #E2F3FB 0%, #F4F9FC 55%, #E6F4EC 100%) !important;
+  border-bottom: 3px solid #3F7CAC !important;
+}
+header.bslib-page-title.navbar > .container-fluid { justify-content: center !important; }
+.eyebrow-pill { display: inline-block; background: #E2F3FB; color: #3F7CAC; font-size: 11px; font-weight: 800; letter-spacing: 0.08em; padding: 4px 12px; border-radius: 999px; }
+.carrier-eyebrow { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #3F7CAC; }
+.city-sub { font-weight: 500; font-size: 1.05rem; color: #526B7A; }
+.preview-tile { background: #F8FBFD; border: 1px solid #D9EAF4; border-radius: 12px; padding: 16px; text-align: left; }
+.preview-tile h6 { font-weight: 700; color: #214E34; margin: 10px 0 4px; }
+.tile-icon { font-size: 1.3rem; color: #3F7CAC; background: #E2F3FB; padding: 9px; border-radius: 10px; }
+
+
+
 "
 
 
@@ -1236,7 +1270,7 @@ ui <- page_sidebar(
   ),
 
   title = div(
-    style = "display: flex; align-items: center; gap: 14px; padding: 6px 0;",
+    style = "display: flex; align-items: center; justify-content: center; width: 100%; gap: 14px; padding: 6px 0;",
     div(icon("plane", style = "font-size: 1.8rem; color: #3F7CAC;"),
         style = "padding: 10px; border-radius: 12px; background: rgba(145, 229, 246, 0.30);"),
     div(
@@ -1244,6 +1278,9 @@ ui <- page_sidebar(
       p("Plan your flight with a clearer view of uncertainty", class = "app-subtitle")
     )
   ),
+  
+  
+  
 
   sidebar = sidebar(
     width = 320,
@@ -1263,12 +1300,12 @@ ui <- page_sidebar(
     p("Times are local to each airport (HH:MM, 24-hour).", class = "small-muted"),
     actionButton("submit", "Analyze my flight", class = "btn-primary btn-lg w-100"),
     hr(),
-    p("Historical estimates, not live flight status.", class = "small-muted")
+    p("Historical estimates based on past observations—not live flight status or definitive predictions.", class = "small-muted")
   ),
 
   conditionalPanel(
     condition = "output.show_results == true",
-    card(card_body(uiOutput("flight_summary"))),
+    card(class = "sticky-flight-bar", card_body(uiOutput("flight_summary"))),
     navset_underline(
       id = "result_tab",
       nav_panel(
@@ -1286,16 +1323,7 @@ ui <- page_sidebar(
       nav_panel(
         "Taxi time",
         card(card_body(uiOutput("taxi_prediction_ui"))),
-        card(
-          card_body(
-            uiOutput("taxi_scope_header"),
-            layout_columns(
-              plotOutput("taxi_out_delay_plot", height = "280px"),
-              plotOutput("taxi_in_delay_plot", height = "280px"),
-              col_widths = c(6, 6)
-            )
-          )
-        )
+        uiOutput("taxi_history_card")
       ),
       nav_panel(
         "Best time to fly",
@@ -1315,7 +1343,34 @@ ui <- page_sidebar(
         )
       )
     )
+  ), 
+  
+  conditionalPanel(
+    condition = "output.show_results != true",
+    card(
+      class = "welcome-card",
+      card_body(
+        div(
+          style = "text-align: center; max-width: 620px; margin: 12px auto 24px;",
+          span("PRE-FLIGHT RISK & TIMING GUIDE", class = "eyebrow-pill"),
+          h3("Know what to expect before you book or board", style = "font-weight: 800; margin-top: 10px;"),
+          p(
+            "Enter your carrier, route, date, and scheduled times on the left to see historical on-time odds, expected delay ranges, and taxi congestion.",
+            class = "small-muted"
+          )
+        ),
+        layout_columns(
+          col_widths = c(3, 3, 3, 3),
+          div(class = "preview-tile", icon("clock", class = "tile-icon"), h6("On-Time Odds"), p("Departure & arrival probabilities with 90% delay ranges.", class = "small-muted")),
+          div(class = "preview-tile", icon("ban", class = "tile-icon"), h6("Cancellation Risk"), p("Flight-specific risk benchmarked against the network average.", class = "small-muted")),
+          div(class = "preview-tile", icon("road", class = "tile-icon"), h6("Ground Taxi"), p("Expected taxi-out and taxi-in times at both airports.", class = "small-muted")),
+          div(class = "preview-tile", icon("sun", class = "tile-icon"), h6("Best Hour to Fly"), p("Full 24-hour comparison to spot lower-delay departure windows.", class = "small-muted"))
+        )
+      )
+    )
   )
+  
+  
 )
 
 
@@ -1382,12 +1437,16 @@ server <- function(input, output, session) {
   # Flight summary card
   # ------------------------------------------------------------------
 
+  # ------------------------------------------------------------------
+  # Flight summary card
+  # ------------------------------------------------------------------
+  
   output$flight_summary <- renderUI({
     details <- user_flight_details()
     row <- flight_row()
     holiday <- as.character(row$holiday_period)
     d <- as.Date(details$flight_date)
-
+    
     tagList(
       p(
         class = "flight-title",
@@ -1410,6 +1469,8 @@ server <- function(input, output, session) {
       )
     )
   })
+ 
+ 
 
   # ------------------------------------------------------------------
   # Departure and arrival
@@ -1542,6 +1603,23 @@ server <- function(input, output, session) {
                    " — ", sprintf("%.0f%% on time", 100 * worst$arr_p_on_time)),
         small_text(strong("Daily swing"), br(), sprintf("%.1f percentage points", 100 * swing),
                    " between the best and worst hours.")
+      ),
+      accordion(
+        open = FALSE,
+        accordion_panel(
+          "How to interpret these estimates",
+          icon = icon("circle-question"),
+          tags$ul(
+            tags$li(tags$strong("24-hour comparison: "),
+                    "shows how on-time arrival odds change across every departure hour on the selected date while keeping the same scheduled flight duration."),
+            tags$li(tags$strong("Optimal departure window: "),
+                    "highlights the daytime hour from 05:00 to 22:00 with the highest historical on-time arrival probability."),
+            tags$li(tags$strong("Daily swing: "),
+                    "the percentage-point difference between the best and worst departure hours of the day."),
+            tags$li(tags$strong("Historical basis: "),
+                    "based on historical flight patterns from September to December, 2023–2025, not live airline schedules or seat availability.")
+          )
+        )
       )
     )
   })
@@ -1647,6 +1725,21 @@ server <- function(input, output, session) {
     
     get("ALL", envir = taxi_cache)
   })
+
+  output$taxi_history_card <- renderUI({
+    if (is.null(taxi_clean)) return(NULL)
+
+    card(
+      card_body(
+        uiOutput("taxi_scope_header"),
+        layout_columns(
+          plotlyOutput("taxi_out_delay_plot", height = "280px"),
+          plotlyOutput("taxi_in_delay_plot", height = "280px"),
+          col_widths = c(6, 6)
+        )
+      )
+    )
+  })
   
   taxi_pred <- reactive({
     validate(need(!is.null(taxi_models), "Missing models/taxi_models.rds. Knit taxi_time_new_2.Rmd first."))
@@ -1744,9 +1837,14 @@ server <- function(input, output, session) {
           "How to interpret these taxi estimates",
           icon = icon("circle-question"),
           tags$ul(
-            tags$li("Estimated taxi-out & taxi-in: predicted medians from quantile regression; half of similar flights taxi faster and half slower."),
-            tags$li("Likely range (blue bar): 5th to 95th percentile interval (~90% of similar flights fall inside)."),
-            tags$li("Taxi-in adds directly to gate arrival delay, whereas long taxi-out (>30 min) signals departure runway congestion.")
+            tags$li(tags$strong("Estimated taxi-out & taxi-in: "),
+                    "predicted median durations from quantile regression; half of similar flights taxi faster and half slower."),
+            tags$li(tags$strong("Likely range (blue bar): "),
+                    "predicted 5th to 95th percentile interval; about 90% of similar flights fall inside."),
+            tags$li(tags$strong("Long-taxi thresholds: "),
+                    "taxi-out over 30 minutes can signal departure runway congestion; taxi-in over 20 minutes adds directly to gate arrival delay."),
+            tags$li(tags$strong("Historical basis: "),
+                    "estimates use historical flights from September to December, 2023–2025, not live airport ground conditions.")
           )
         )
       )
@@ -1767,83 +1865,29 @@ server <- function(input, output, session) {
     )
   })
   
-  output$taxi_out_delay_plot <- renderPlot({
-    
-    ggplot(
-      taxi_bundle()$out_sum,
-      aes(
-        x = taxi_out_group,
-        y = departure_delay_rate
-      )
-    ) +
-      geom_col(
-        fill = "#3F7CAC",
-        width = 0.7
-      ) +
-      geom_text(
-        aes(
-          label = paste0(
-            round(departure_delay_rate, 1),
-            "%"
-          )
-        ),
-        vjust = -0.5,
-        size = 3.5
-      ) +
-      scale_y_continuous(
-        expand = expansion(mult = c(0, 0.15))
-      ) +
-      labs(
-        title = "Departure Delay Rate by Taxi-Out Time",
-        subtitle = "Percentage of flights departing >15 minutes late",
-        x = "Taxi-Out Time (minutes)",
-        y = "Departure Delay Rate (%)"
-      ) +
-      theme_minimal(base_size = 12) +
-      theme(
-        plot.title = element_text(face = "bold"),
-        panel.grid.minor = element_blank()
-      )
+  output$taxi_out_delay_plot <- renderPlotly({
+    tp <- taxi_pred()
+    taxi_delay_bar_plotly(
+      taxi_bundle()$out_sum, "taxi_out_group", "departure_delay_rate",
+      taxi_bin_for(tp$out$q50),
+      "Departure Delay Rate by Taxi-Out Time",
+      "Taxi-Out Duration (min)", "Delayed >15 min (%)", "#3F7CAC"
+    )
   })
   
-  output$taxi_in_delay_plot <- renderPlot({
-    
-    ggplot(
-      taxi_bundle()$in_sum,
-      aes(
-        x = taxi_in_group,
-        y = arrival_delay_rate
-      )
-    ) +
-      geom_col(
-        fill = "#A9714B",
-        width = 0.7
-      ) +
-      geom_text(
-        aes(
-          label = paste0(
-            round(arrival_delay_rate, 1),
-            "%"
-          )
-        ),
-        vjust = -0.5,
-        size = 3.5
-      ) +
-      scale_y_continuous(
-        expand = expansion(mult = c(0, 0.15))
-      ) +
-      labs(
-        title = "Arrival Delay Rate by Taxi-In Time",
-        subtitle = "Percentage of flights arriving >15 minutes late",
-        x = "Taxi-In Time (minutes)",
-        y = "Arrival Delay Rate (%)"
-      ) +
-      theme_minimal(base_size = 12) +
-      theme(
-        plot.title = element_text(face = "bold"),
-        panel.grid.minor = element_blank()
-      )
+  output$taxi_in_delay_plot <- renderPlotly({
+    tp <- taxi_pred()
+    taxi_delay_bar_plotly(
+      taxi_bundle()$in_sum, "taxi_in_group", "arrival_delay_rate",
+      taxi_bin_for(tp$in_pred$q50),
+      "Arrival Delay Rate by Taxi-In Time",
+      "Taxi-In Duration (min)", "Delayed >15 min (%)", "#A9714B"
+    )
   })
+  
+  
+
+     
   
   # ------------------------------------------------------------------
   # Results Panel Visibility & Dynamic Layout
