@@ -78,26 +78,31 @@ if (length(data_file) > 0 && !is.na(data_file)) {
 # --------------------------------------------------------------------
 
 model_dir_candidates <- c("models", "../models", ".")
-model_dir_candidates <- model_dir_candidates[
-  dir.exists(model_dir_candidates)
-]
+model_dir_candidates <- model_dir_candidates[dir.exists(model_dir_candidates)]
+model_files <- lapply(
+  model_dir_candidates,
+  function(path) c(
+    departure = file.path(path, "departure_models.rds"),
+    arrival = file.path(path, "arrival_models.rds")
+  )
+)
+complete_model_set <- vapply(
+  model_files,
+  function(paths) all(file.exists(paths)),
+  logical(1)
+)
 
-model_dir <- model_dir_candidates[1]
-
-if (length(model_dir) == 0 || is.na(model_dir)) {
-  stop("Could not find the models folder.")
+if (!any(complete_model_set)) {
+  stop(
+    "Could not find departure_models.rds and arrival_models.rds. Checked: ",
+    paste(unlist(model_files), collapse = ", ")
+  )
 }
 
-dep_model_path <- file.path(model_dir, "departure_models.rds")
-arr_model_path <- file.path(model_dir, "arrival_models.rds")
-
-if (!file.exists(dep_model_path)) {
-  stop("Missing models/departure_models.rds")
-}
-
-if (!file.exists(arr_model_path)) {
-  stop("Missing models/arrival_models.rds")
-}
+selected_model_paths <- model_files[[which(complete_model_set)[1]]]
+dep_model_path <- unname(selected_model_paths[["departure"]])
+arr_model_path <- unname(selected_model_paths[["arrival"]])
+model_dir <- dirname(dep_model_path)
 
 dep_models <- readRDS(dep_model_path)
 arrival_models <- readRDS(arr_model_path)
@@ -108,6 +113,14 @@ arrival_models <- readRDS(arr_model_path)
 # --------------------------------------------------------------------
 cancel_model_path <- file.path(model_dir, "cancellation_models.rds")
 cancel_models <- if (file.exists(cancel_model_path)) readRDS(cancel_model_path) else NULL
+
+taxi_model_path_candidates <- c(
+  file.path(model_dir, "taxi_models.rds"),
+  "src/models/taxi_models.rds",
+  "../src/models/taxi_models.rds"
+)
+taxi_model_path_candidates <- taxi_model_path_candidates[file.exists(taxi_model_path_candidates)]
+taxi_models <- if (length(taxi_model_path_candidates)) readRDS(taxi_model_path_candidates[1]) else NULL
 
 # Average cancellation rate over all flights in the data, shown for context.
 cancel_average <- if (!is.null(data)) mean(data$cancelled == 1, na.rm = TRUE) else NA_real_
@@ -158,97 +171,11 @@ if (!is.null(data)) {
         .groups = "drop"
       )
     
-    stats_tbl <- tibble(
-      Metric = c(
-        "Taxi-Out Time (Origin)",
-        "Taxi-In Time (Destination)"
-      ),
-      Mean_Min = round(
-        c(
-          mean(df$taxi_out, na.rm = TRUE),
-          mean(df$taxi_in, na.rm = TRUE)
-        ), 2
-      ),
-      Median_Min = round(
-        c(
-          median(df$taxi_out, na.rm = TRUE),
-          median(df$taxi_in, na.rm = TRUE)
-        ), 2
-      ),
-      SD_Min = round(
-        c(
-          sd(df$taxi_out, na.rm = TRUE),
-          sd(df$taxi_in, na.rm = TRUE)
-        ), 2
-      )
-    )
-    
-    # Fit Multiple Linear Regression models on the active flight scope
-    dep_reg_df <- df %>%
-      select(departure_delay, taxi_out, taxi_in) %>%
-      filter(
-        is.finite(departure_delay),
-        is.finite(taxi_out),
-        is.finite(taxi_in)
-      )
-    
-    arr_reg_df <- df %>%
-      select(arrival_delay, taxi_out, taxi_in) %>%
-      filter(
-        is.finite(arrival_delay),
-        is.finite(taxi_out),
-        is.finite(taxi_in)
-      )
-    
-    m_dep <- lm(departure_delay ~ taxi_out + taxi_in, data = dep_reg_df)
-    m_arr <- lm(arrival_delay ~ taxi_out + taxi_in, data = arr_reg_df)
-    
-    format_reg_coefs <- function(mod, outcome_label) {
-      broom::tidy(mod, conf.int = TRUE) %>%
-        mutate(
-          Outcome = outcome_label,
-          Term = dplyr::recode(
-            term,
-            "(Intercept)" = "Intercept",
-            "taxi_out" = "Taxi-Out Time (min)",
-            "taxi_in" = "Taxi-In Time (min)"
-          ),
-          Estimate = round(estimate, 3),
-          `Std. Error` = round(std.error, 3),
-          `95% CI` = sprintf("[%.3f, %.3f]", conf.low, conf.high),
-          `t-stat` = round(statistic, 2),
-          `p-value` = ifelse(p.value < 0.001, "< 0.001", sprintf("%.3f", p.value))
-        ) %>%
-        select(Outcome, Term, Estimate, `Std. Error`, `95% CI`, `t-stat`, `p-value`)
-    }
-    
-    format_reg_fit <- function(mod, outcome_label) {
-      broom::glance(mod) %>%
-        transmute(
-          Model = outcome_label,
-          `Observations (n)` = format(nobs, big.mark = ","),
-          `R-squared` = sprintf("%.4f", r.squared),
-          `Adj. R-squared` = sprintf("%.4f", adj.r.squared),
-          `Residual SE` = round(sigma, 2),
-          `F-statistic` = round(statistic, 1),
-          `Model p-value` = ifelse(p.value < 0.001, "< 0.001", sprintf("%.3f", p.value))
-        )
-    }
-    
     list(
       n = nrow(df),
       scope = scope_label,
       out_sum = out_sum,
-      in_sum = in_sum,
-      stats_tbl = stats_tbl,
-      lm_tbl = bind_rows(
-        format_reg_coefs(m_dep, "Departure Delay"),
-        format_reg_coefs(m_arr, "Arrival Delay")
-      ),
-      fit_tbl = bind_rows(
-        format_reg_fit(m_dep, "Departure Delay ~ Taxi-Out + Taxi-In"),
-        format_reg_fit(m_arr, "Arrival Delay ~ Taxi-Out + Taxi-In")
-      )
+      in_sum = in_sum
     )
   }
   
@@ -425,6 +352,74 @@ predict_saved <- function(mod, newdata) {
     q95 = q[, 3]
   )
 }
+
+# Predict 5th, 50th, and 95th percentiles from saved taxi quantile models
+predict_taxi_quantiles <- function(mod, newdata) {
+  model_terms <- mod$terms
+  class(model_terms) <- "terms"
+  mf <- stats::model.frame(model_terms, newdata, xlev = mod$xlevels)
+  X  <- stats::model.matrix(model_terms, mf)
+  missing_cols <- setdiff(rownames(mod$coef), colnames(X))
+  if (length(missing_cols)) {
+    stop("Taxi prediction is missing model columns: ", paste(missing_cols, collapse = ", "))
+  }
+  X <- X[, rownames(mod$coef), drop = FALSE]
+  q  <- unname(t(apply(as.matrix(X %*% mod$coef), 1, sort)))
+  tibble(
+    q05 = pmax(1, q[, 1]),
+    q50 = pmax(1, q[, 2]),
+    q95 = pmax(1, q[, 3])
+  )
+}
+
+make_taxi_flight_row <- function(details) {
+  dep_hhmm <- parse_hhmm(details$dep_time)
+  arr_hhmm <- parse_hhmm(details$arr_time)
+  validate(
+    need(!is.na(dep_hhmm), "Enter a valid departure time before estimating taxi times."),
+    need(!is.na(arr_hhmm), "Enter a valid arrival time before estimating taxi times.")
+  )
+  dep_hour <- to_hour(dep_hhmm)
+  arr_hour <- to_hour(arr_hhmm)
+
+  tibble(
+    airline = as.character(details$airline),
+    origin = as.character(details$origin),
+    destination = as.character(details$destination),
+    origin_hub = details$origin %in% hub_lookup[[details$airline]],
+    destination_hub = details$destination %in% hub_lookup[[details$airline]],
+    dep_sin24 = sin(2 * pi * dep_hour / 24),
+    dep_cos24 = cos(2 * pi * dep_hour / 24),
+    dep_sin12 = sin(4 * pi * dep_hour / 24),
+    dep_cos12 = cos(4 * pi * dep_hour / 24),
+    arr_sin24 = sin(2 * pi * arr_hour / 24),
+    arr_cos24 = cos(2 * pi * arr_hour / 24),
+    arr_sin12 = sin(4 * pi * arr_hour / 24),
+    arr_cos12 = cos(4 * pi * arr_hour / 24)
+  )
+}
+
+# Estimate probability of abnormally long taxi time from the 5th/50th/95th quantiles
+prob_taxi_exceeds <- function(q05, q50, q95, threshold) {
+  z95 <- qnorm(0.95)
+  q05 <- max(q05, 0.5)
+  q50 <- max(q50, q05 + 0.1)
+  q95 <- max(q95, q50 + 0.1)
+  sigma <- if (threshold >= q50) (log(q95) - log(q50)) / z95 else (log(q50) - log(q05)) / z95
+  1 - pnorm((log(threshold) - log(q50)) / sigma)
+}
+
+# Match predicted median to the duration bins used in taxi_clean
+taxi_bin_for <- function(minutes) {
+  as.character(cut(
+    minutes,
+    breaks = c(-Inf, 5, 10, 15, 20, 30, 45, 60, Inf),
+    labels = c("0-5", "5-10", "10-15", "15-20", "20-30", "30-45", "45-60", "60+"),
+    right = FALSE
+  ))
+}
+
+
 
 minutes_words <- function(m) {
   
@@ -965,6 +960,113 @@ cancel_plotly <- function(pred, average) {
     config(displayModeBar = FALSE)
 }
 
+
+# 1. Interactive 5th-95th percentile range chart for Taxi-Out & Taxi-In
+taxi_interval_plotly <- function(pred_out, pred_in, origin, destination,
+                                 apt_med_out, apt_med_in) {
+  x_max <- max(pred_out$q95, pred_in$q95, apt_med_out, apt_med_in, 32) * 1.12
+  
+  bars <- list(
+    list(type = "line", x0 = pred_out$q05, x1 = pred_out$q95, y0 = 2, y1 = 2, yref = "y",
+         layer = "below", line = list(color = "#9DBBE0", width = 18)),
+    list(type = "line", x0 = pred_in$q05, x1 = pred_in$q95, y0 = 1, y1 = 1, yref = "y",
+         layer = "below", line = list(color = "#9DBBE0", width = 18)),
+    list(type = "line", x0 = 30, x1 = 30, y0 = 1.62, y1 = 2.42, yref = "y",
+         line = list(color = "#C0392B", dash = "dash", width = 1.4)),
+    list(type = "line", x0 = 20, x1 = 20, y0 = 0.62, y1 = 1.42, yref = "y",
+         line = list(color = "#C0392B", dash = "dash", width = 1.4))
+  )
+  
+  notes <- list(
+    list(x = pred_out$q50, y = 2.33, text = sprintf("<b>Estimated: %.1f min</b>", pred_out$q50),
+         showarrow = FALSE, font = list(color = "#183153", size = 14), bgcolor = "white"),
+    list(x = pred_out$q05, y = 1.68, text = sprintf("%.0f min", round(pred_out$q05)),
+         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
+    list(x = pred_out$q95, y = 1.68, text = sprintf("%.0f min", round(pred_out$q95)),
+         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
+    list(x = 30, y = 2.45, text = " 30 min (long taxi-out)",
+         showarrow = FALSE, xanchor = "left", font = list(color = "#C0392B", size = 11)),
+    list(x = pred_in$q50, y = 1.33, text = sprintf("<b>Estimated: %.1f min</b>", pred_in$q50),
+         showarrow = FALSE, font = list(color = "#183153", size = 14), bgcolor = "white"),
+    list(x = pred_in$q05, y = 0.68, text = sprintf("%.0f min", round(pred_in$q05)),
+         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
+    list(x = pred_in$q95, y = 0.68, text = sprintf("%.0f min", round(pred_in$q95)),
+         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
+    list(x = 20, y = 1.45, text = " 20 min (long taxi-in)",
+         showarrow = FALSE, xanchor = "left", font = list(color = "#C0392B", size = 11))
+  )
+  
+  plot_ly() |>
+    add_markers(
+      x = c(pred_out$q05, pred_out$q50, pred_out$q95, pred_in$q05, pred_in$q50, pred_in$q95),
+      y = c(2, 2, 2, 1, 1, 1),
+      marker = list(size = c(11, 19, 11, 11, 19, 11),
+                    color = c("#2463A6", "#183153", "#2463A6", "#2463A6", "#183153", "#2463A6")),
+      hoverlabel = list(bgcolor = "#183153", font = list(color = "white")),
+      hoverinfo = "text",
+      text = c(
+        sprintf("<b>%.1f min</b><br>5th percentile at %s", pred_out$q05, origin),
+        sprintf("<b>Estimated median: %.1f min</b><br>Typical taxi-out at %s", pred_out$q50, origin),
+        sprintf("<b>%.1f min</b><br>95th percentile at %s", pred_out$q95, origin),
+        sprintf("<b>%.1f min</b><br>5th percentile at %s", pred_in$q05, destination),
+        sprintf("<b>Estimated median: %.1f min</b><br>Typical taxi-in at %s", pred_in$q50, destination),
+        sprintf("<b>%.1f min</b><br>95th percentile at %s", pred_in$q95, destination)
+      )
+    ) |>
+    add_markers(
+      x = c(apt_med_out, apt_med_in), y = c(2, 1),
+      marker = list(symbol = "diamond", size = 11, color = "#D97706",
+                    line = list(color = "white", width = 1.5)),
+      hoverlabel = list(bgcolor = "#92400E", font = list(color = "white")),
+      hoverinfo = "text",
+      text = c(
+        sprintf("<b>%s airport median: %.0f min</b>", origin, apt_med_out),
+        sprintf("<b>%s airport median: %.0f min</b>", destination, apt_med_in)
+      )
+    ) |>
+    layout(
+      shapes = bars, annotations = notes,
+      xaxis = list(title = "Taxi duration (min). Blue bar: 90% likely range; amber diamond: airport median",
+                   range = c(0, x_max), zeroline = FALSE, gridcolor = "#f1f5f9"),
+      yaxis = list(tickmode = "array", tickvals = c(1, 2),
+                   ticktext = c(sprintf("<b>Taxi-In</b><br>(%s)", destination),
+                                sprintf("<b>Taxi-Out</b><br>(%s)", origin)),
+                   range = c(0.45, 2.65), fixedrange = TRUE, showgrid = FALSE),
+      showlegend = FALSE, hovermode = "closest",
+      margin = list(t = 10, b = 50, l = 85, r = 20)
+    ) |>
+    config(displayModeBar = FALSE)
+}
+
+# 2. Interactive historical delay-rate bar chart highlighting your flight's bracket
+taxi_delay_bar_plotly <- function(df_sum, group_col, rate_col, active_bin,
+                                  title_text, x_label, y_label, base_color) {
+  groups <- as.character(df_sum[[group_col]])
+  rates  <- df_sum[[rate_col]]
+  colors <- ifelse(groups == active_bin, "#B91C1C", base_color)
+  
+  plot_ly(
+    x = factor(groups, levels = groups), y = rates, type = "bar",
+    marker = list(color = colors),
+    text = sprintf("%.1f%%", rates), textposition = "outside",
+    hoverinfo = "text",
+    hovertext = sprintf("<b>Taxi: %s min</b><br>Delay rate: <b>%.1f%%</b>%s",
+                        groups, rates,
+                        ifelse(groups == active_bin, "<br><i>(Your flight's predicted bracket)</i>", ""))
+  ) |>
+    layout(
+      title = list(text = paste0("<b>", title_text, "</b>"), font = list(size = 13, color = "#183153")),
+      xaxis = list(title = x_label, showgrid = FALSE),
+      yaxis = list(title = y_label, range = c(0, max(rates, na.rm = TRUE) * 1.18), gridcolor = "#f1f5f9"),
+      showlegend = FALSE, margin = list(t = 40, b = 45, l = 45, r = 15)
+    ) |>
+    config(displayModeBar = FALSE)
+}
+
+
+
+
+
 app_css <- "
 .big-number { font-size: 3rem; font-weight: 700; color: #2463A6; line-height: 1.1; margin: 4px 0 6px; }
 .big-text { font-size: 2.1rem; font-weight: 700; color: #183153; line-height: 1.15; margin: 4px 0 6px; }
@@ -984,12 +1086,109 @@ app_css <- "
 .navbar, .bslib-page-title { padding-left: 16px; background-color: #ffffff !important; border-bottom: 1px solid #e2e8f0; }
 .bslib-page-title .app-subtitle { color: #64748b !important; }
 .bslib-page-title .app-title { color: #183153 !important; }
+.risk-pill-low { display: inline-block; background: #DCFCE7; color: #166534; border-radius: 6px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
+.risk-pill-mod { display: inline-block; background: #FEF3C7; color: #92400E; border-radius: 6px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
+.risk-pill-high { display: inline-block; background: #FEE2E2; color: #991B1B; border-radius: 6px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
+.taxi-banner { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 10px; padding: 14px 18px; margin-bottom: 16px; }
 "
+
+
+# --------------------------------------------------------------------
+# Taxi-Out & Taxi-In Quantile Regression Models, Helpers & CSS
+# --------------------------------------------------------------------
+
+taxi_interval_plotly <- function(pred_out, pred_in, origin, destination,
+                                 apt_med_out, apt_med_in) {
+  x_max <- max(pred_out$q95, pred_in$q95, apt_med_out, apt_med_in, 32) * 1.12
+  
+  bars <- list(
+    list(type = "line", x0 = pred_out$q05, x1 = pred_out$q95, y0 = 2, y1 = 2, yref = "y",
+         layer = "below", line = list(color = "#9DBBE0", width = 18)),
+    list(type = "line", x0 = pred_in$q05, x1 = pred_in$q95, y0 = 1, y1 = 1, yref = "y",
+         layer = "below", line = list(color = "#9DBBE0", width = 18)),
+    list(type = "line", x0 = 30, x1 = 30, y0 = 1.62, y1 = 2.42, yref = "y",
+         line = list(color = "#C0392B", dash = "dash", width = 1.4)),
+    list(type = "line", x0 = 20, x1 = 20, y0 = 0.62, y1 = 1.42, yref = "y",
+         line = list(color = "#C0392B", dash = "dash", width = 1.4))
+  )
+  
+  notes <- list(
+    list(x = pred_out$q50, y = 2.33, text = sprintf("<b>Estimated: %.1f min</b>", pred_out$q50),
+         showarrow = FALSE, font = list(color = "#183153", size = 14), bgcolor = "white"),
+    list(x = pred_out$q05, y = 1.68, text = sprintf("%.0f min", round(pred_out$q05)),
+         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
+    list(x = pred_out$q95, y = 1.68, text = sprintf("%.0f min", round(pred_out$q95)),
+         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
+    list(x = 30, y = 2.45, text = " 30 min (long taxi-out)",
+         showarrow = FALSE, xanchor = "left", font = list(color = "#C0392B", size = 11)),
+    list(x = pred_in$q50, y = 1.33, text = sprintf("<b>Estimated: %.1f min</b>", pred_in$q50),
+         showarrow = FALSE, font = list(color = "#183153", size = 14), bgcolor = "white"),
+    list(x = pred_in$q05, y = 0.68, text = sprintf("%.0f min", round(pred_in$q05)),
+         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
+    list(x = pred_in$q95, y = 0.68, text = sprintf("%.0f min", round(pred_in$q95)),
+         showarrow = FALSE, font = list(color = "#2463A6", size = 12)),
+    list(x = 20, y = 1.45, text = " 20 min (long taxi-in)",
+         showarrow = FALSE, xanchor = "left", font = list(color = "#C0392B", size = 11))
+  )
+  
+  plot_ly() |>
+    add_markers(
+      x = c(pred_out$q05, pred_out$q50, pred_out$q95, pred_in$q05, pred_in$q50, pred_in$q95),
+      y = c(2, 2, 2, 1, 1, 1),
+      marker = list(size = c(11, 19, 11, 11, 19, 11),
+                    color = c("#2463A6", "#183153", "#2463A6", "#2463A6", "#183153", "#2463A6")),
+      hoverlabel = list(bgcolor = "#183153", font = list(color = "white")),
+      hoverinfo = "text",
+      text = c(
+        sprintf("<b>%.1f min</b><br>5th percentile at %s", pred_out$q05, origin),
+        sprintf("<b>Estimated median: %.1f min</b><br>Typical taxi-out at %s", pred_out$q50, origin),
+        sprintf("<b>%.1f min</b><br>95th percentile at %s", pred_out$q95, origin),
+        sprintf("<b>%.1f min</b><br>5th percentile at %s", pred_in$q05, destination),
+        sprintf("<b>Estimated median: %.1f min</b><br>Typical taxi-in at %s", pred_in$q50, destination),
+        sprintf("<b>%.1f min</b><br>95th percentile at %s", pred_in$q95, destination)
+      )
+    ) |>
+    add_markers(
+      x = c(apt_med_out, apt_med_in), y = c(2, 1),
+      marker = list(symbol = "diamond", size = 11, color = "#D97706",
+                    line = list(color = "white", width = 1.5)),
+      hoverlabel = list(bgcolor = "#92400E", font = list(color = "white")),
+      hoverinfo = "text",
+      text = c(
+        sprintf("<b>%s airport median: %.0f min</b>", origin, apt_med_out),
+        sprintf("<b>%s airport median: %.0f min</b>", destination, apt_med_in)
+      )
+    ) |>
+    layout(
+      shapes = bars, annotations = notes,
+      xaxis = list(title = "Taxi duration (min). Blue bar: 90% likely range; amber diamond: airport median",
+                   range = c(0, x_max), zeroline = FALSE, gridcolor = "#f1f5f9"),
+      yaxis = list(tickmode = "array", tickvals = c(1, 2),
+                   ticktext = c(sprintf("<b>Taxi-In</b><br>(%s)", destination),
+                                sprintf("<b>Taxi-Out</b><br>(%s)", origin)),
+                   range = c(0.45, 2.65), fixedrange = TRUE, showgrid = FALSE),
+      showlegend = FALSE, hovermode = "closest",
+      margin = list(t = 10, b = 50, l = 85, r = 20)
+    ) |>
+    config(displayModeBar = FALSE)
+}
+
+app_css <- paste(app_css, "
+.risk-pill-low { display: inline-block; background: #DCFCE7; color: #166534; border-radius: 6px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
+.risk-pill-mod { display: inline-block; background: #FEF3C7; color: #92400E; border-radius: 6px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
+.risk-pill-high { display: inline-block; background: #FEE2E2; color: #991B1B; border-radius: 6px; padding: 3px 10px; font-size: 13px; font-weight: 700; }
+.taxi-banner { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 10px; padding: 14px 18px; margin-bottom: 16px; }
+")
+
+
 
 
 # ====================================================================
 # 3. UI
 # ====================================================================
+
+
+
 
 ui <- page_sidebar(
 
@@ -1044,6 +1243,7 @@ ui <- page_sidebar(
       ),
       nav_panel(
         "Taxi time",
+        card(card_body(uiOutput("taxi_prediction_ui"))),
         card(
           card_body(
             uiOutput("taxi_scope_header"),
@@ -1051,27 +1251,7 @@ ui <- page_sidebar(
               plotOutput("taxi_out_delay_plot", height = "280px"),
               plotOutput("taxi_in_delay_plot", height = "280px"),
               col_widths = c(6, 6)
-            ),
-            hr(),
-            h5("Taxi duration summary statistics", style = "font-weight: 600;"),
-            tableOutput("taxi_summary_table")
-          )
-        ),
-        card(
-          card_header("Multiple linear regression: taxi duration vs. flight delays"),
-          card_body(
-            p(
-              paste(
-                "Estimated delay change (in minutes) per additional minute of",
-                "taxi-out or taxi-in time, with 95% confidence intervals:"
-              ),
-              class = "small-muted"
-            ),
-            h6("Regression coefficients", style = "font-weight: 600; margin-top: 10px;"),
-            tableOutput("taxi_uncertainty_table"),
-            hr(),
-            h6("Model fit statistics", style = "font-weight: 600;"),
-            tableOutput("taxi_fit_table")
+            )
           )
         )
       )
@@ -1361,6 +1541,116 @@ server <- function(input, output, session) {
     get("ALL", envir = taxi_cache)
   })
   
+  taxi_pred <- reactive({
+    validate(need(!is.null(taxi_models), "Missing models/taxi_models.rds. Knit taxi_time_new_2.Rmd first."))
+    details <- user_flight_details()
+    row <- make_taxi_flight_row(details)
+    
+    pred_out <- predict_taxi_quantiles(taxi_models$taxi_out, row)
+    pred_in  <- predict_taxi_quantiles(taxi_models$taxi_in, row)
+    
+    p_long_out <- prob_taxi_exceeds(pred_out$q05, pred_out$q50, pred_out$q95, threshold = 30)
+    p_long_in  <- prob_taxi_exceeds(pred_in$q05,  pred_in$q50,  pred_in$q95,  threshold = 20)
+    p_any_long <- 1 - (1 - p_long_out) * (1 - p_long_in)
+    
+    list(
+      origin = details$origin,
+      destination = details$destination,
+      out = pred_out,
+      in_pred = pred_in,
+      p_long_out = p_long_out,
+      p_long_in = p_long_in,
+      p_any_long = p_any_long,
+      typ_out_all = as.numeric(taxi_models$typical["taxi_out"]),
+      typ_in_all  = as.numeric(taxi_models$typical["taxi_in"]),
+      typ_out_apt = as.numeric(taxi_models$typical_airport$taxi_out[details$origin]),
+      typ_in_apt  = as.numeric(taxi_models$typical_airport$taxi_in[details$destination]),
+      total_q50   = pred_out$q50 + pred_in$q50,
+      total_typ_all = as.numeric(taxi_models$typical["taxi_out"] + taxi_models$typical["taxi_in"])
+    )
+  })
+  
+  output$taxi_prediction_ui <- renderUI({
+    tp <- taxi_pred()
+    
+    risk_tier <- if (tp$p_any_long >= 0.25 || (tp$total_q50 - tp$total_typ_all) >= 6) {
+      list(label = "Elevated taxi delay factor", cls = "risk-pill-high")
+    } else if (tp$p_any_long >= 0.12 || (tp$total_q50 - tp$total_typ_all) >= 2.5) {
+      list(label = "Moderate taxi delay factor", cls = "risk-pill-mod")
+    } else {
+      list(label = "Low taxi delay factor", cls = "risk-pill-low")
+    }
+    
+    cmp_words <- function(diff_val, apt) {
+      if (abs(diff_val) < 0.5) sprintf("Right on %s's typical median", apt)
+      else if (diff_val > 0) sprintf("+%.1f min longer than %s median", diff_val, apt)
+      else sprintf("%.1f min faster than %s median", abs(diff_val), apt)
+    }
+    
+    tagList(
+      div(
+        class = "taxi-banner",
+        div(
+          style = "display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;",
+          div(
+            span(risk_tier$label, class = risk_tier$cls),
+            span(style = "margin-left: 10px; font-weight: 600; color: #183153;",
+                 sprintf("Estimated total ground taxi: %.0f min (network typical: %.0f min)",
+                         tp$total_q50, tp$total_typ_all))
+          ),
+          div(
+            class = "small-muted", style = "margin: 0;",
+            HTML(sprintf("Chance of abnormally long taxi on either end: <strong>%s</strong>", pct_text(tp$p_any_long))),
+            info_icon("Probability that taxi-out exceeds 30 min at origin or taxi-in exceeds 20 min at destination.")
+          )
+        )
+      ),
+      layout_columns(
+        col_widths = c(6, 6),
+        div(
+          class = "headline-block",
+          h5(sprintf("Chance of long taxi-out at %s (>30 min)", tp$origin)),
+          div(pct_text(tp$p_long_out), class = "big-number",
+              style = if (tp$p_long_out >= 0.15) "color: #B91C1C;" else "color: #2463A6;"),
+          p(style = "font-size: 1.15rem; font-weight: 700; color: #183153; margin: 4px 0 2px;",
+            sprintf("Estimated taxi-out: %.1f min (range: %.0f–%.0f min)", tp$out$q50, tp$out$q05, tp$out$q95)),
+          small_text(sprintf("%s (%.0f min) · Network median: %.0f min",
+                             cmp_words(tp$out$q50 - tp$typ_out_apt, tp$origin), tp$typ_out_apt, tp$typ_out_all))
+        ),
+        div(
+          class = "headline-block headline-right",
+          h5(sprintf("Chance of long taxi-in at %s (>20 min)", tp$destination)),
+          div(pct_text(tp$p_long_in), class = "big-number",
+              style = if (tp$p_long_in >= 0.15) "color: #B91C1C;" else "color: #2463A6;"),
+          p(style = "font-size: 1.15rem; font-weight: 700; color: #183153; margin: 4px 0 2px;",
+            sprintf("Estimated taxi-in: %.1f min (range: %.0f–%.0f min)", tp$in_pred$q50, tp$in_pred$q05, tp$in_pred$q95)),
+          small_text(sprintf("%s (%.0f min) · Network median: %.0f min",
+                             cmp_words(tp$in_pred$q50 - tp$typ_in_apt, tp$destination), tp$typ_in_apt, tp$typ_in_all))
+        )
+      ),
+      hr(),
+      h5("Predicted taxi duration & likely range (5th–95th percentile)"),
+      plotlyOutput("taxi_interval_plot", height = "250px"),
+      accordion(
+        open = FALSE,
+        accordion_panel(
+          "How to interpret these taxi estimates",
+          icon = icon("circle-question"),
+          tags$ul(
+            tags$li("Estimated taxi-out & taxi-in: predicted medians from quantile regression; half of similar flights taxi faster and half slower."),
+            tags$li("Likely range (blue bar): 5th to 95th percentile interval (~90% of similar flights fall inside)."),
+            tags$li("Taxi-in adds directly to gate arrival delay, whereas long taxi-out (>30 min) signals departure runway congestion.")
+          )
+        )
+      )
+    )
+  })
+  
+  output$taxi_interval_plot <- renderPlotly({
+    tp <- taxi_pred()
+    taxi_interval_plotly(tp$out, tp$in_pred, tp$origin, tp$destination, tp$typ_out_apt, tp$typ_in_apt)
+  })
+  
   output$taxi_scope_header <- renderUI({
     
     p(
@@ -1448,19 +1738,6 @@ server <- function(input, output, session) {
       )
   })
   
-  output$taxi_summary_table <- renderTable({
-    taxi_bundle()$stats_tbl
-  })
-  
-  output$taxi_uncertainty_table <- renderTable({
-    taxi_bundle()$lm_tbl
-  })
-  
-  output$taxi_fit_table <- renderTable({
-    taxi_bundle()$fit_tbl
-  })
-  
-
   # ------------------------------------------------------------------
   # Results Panel Visibility & Dynamic Layout
   # ------------------------------------------------------------------

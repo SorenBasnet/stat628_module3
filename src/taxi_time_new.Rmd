@@ -789,6 +789,9 @@ gridExtra::grid.arrange(p_resid, p_qq, ncol = 2)
 The residuals are strongly right-skewed, because a few flights have very long delays, and their spread grows with the fitted value. The normal-theory standard errors would therefore be unreliable, which is why we report standard errors clustered by date. The skewness is also why we do not use this linear model to predict, and why Section 8 uses quantile regression instead.
 
 
+
+
+
 # 8. Predicting the Taxi Times of a Flight
 
 The app must tell a passenger whether taxi-out or taxi-in is likely to be a big factor for their flight. Actual taxi times are only known after the flight, so we cannot use them for this. Instead we predict the taxi-out and taxi-in times of a flight from information known when booking: the airline, the origin and destination airports and the scheduled departure and arrival times, the inputs the assignment requires.
