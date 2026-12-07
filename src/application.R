@@ -896,6 +896,7 @@ outcome_panel_ui <- function(pred, verb, plot_ui_id) {
 
 # Predict all 24 departure-hour options while preserving the user's flight date
 # and scheduled block duration. The arrival clock wraps past midnight as needed.
+
 sweep_24h_predictions <- function(details) {
   dep_hhmm <- parse_hhmm(details$dep_time)
   arr_hhmm <- parse_hhmm(details$arr_time)
@@ -904,13 +905,15 @@ sweep_24h_predictions <- function(details) {
     need(!is.na(arr_hhmm), "Enter a valid arrival time to compare hours."),
     need(!is.na(as.Date(details$flight_date)), "Choose a flight date to compare hours.")
   )
-
+  
   dep_hour <- to_hour(dep_hhmm)
   arr_hour <- to_hour(arr_hhmm)
   block_duration <- (arr_hour - dep_hour) %% 24
   if (block_duration == 0) block_duration <- 2.5
-
-  hours <- 0:23
+  
+  selected_int <- as.integer(floor(dep_hour))
+  hours <- sort(unique(c(6:23, selected_int)))
+  
   grid_df <- bind_rows(lapply(hours, function(hour) {
     make_flight_row(
       details$airline,
@@ -921,7 +924,7 @@ sweep_24h_predictions <- function(details) {
       ((hour + block_duration) %% 24) * 100
     )
   }))
-
+  
   dep <- predict_saved(dep_models, grid_df)
   arr <- predict_saved(arrival_models, grid_df)
   cancel <- if (!is.null(cancel_models)) {
@@ -929,10 +932,11 @@ sweep_24h_predictions <- function(details) {
   } else {
     rep(NA_real_, length(hours))
   }
-
+  
   tibble(
     hour = hours,
     time_label = sprintf("%02d:00", hours),
+    is_regular_hour = hours %in% 6:23,
     dep_p_on_time = dep$p_on_time,
     dep_q50 = dep$q50,
     arr_p_on_time = arr$p_on_time,
@@ -944,12 +948,14 @@ sweep_24h_predictions <- function(details) {
 }
 
 time_of_day_plotly <- function(pred, selected_hour) {
-  daytime <- pred %>% filter(hour >= 5, hour <= 22)
-  best_pool <- if (nrow(daytime)) daytime else pred
-  best_row <- best_pool[which.max(best_pool$arr_p_on_time), , drop = FALSE]
-  selected_row <- pred[pred$hour == selected_hour, , drop = FALSE]
-
-  hover <- sprintf(
+  regular <- pred %>% filter(is_regular_hour)
+  best_idx <- which.max(regular$arr_p_on_time)
+  best_row <- regular[best_idx, , drop = FALSE]
+  
+  sel_idx <- which.min(abs(pred$hour - selected_hour))
+  selected_row <- pred[sel_idx, , drop = FALSE]
+  
+  hover <- unname(sprintf(
     paste0(
       "<b>Departure Time: %s</b>",
       "<br>On-Time Arrival Chance: %.1f%%",
@@ -962,43 +968,49 @@ time_of_day_plotly <- function(pred, selected_hour) {
     vapply(pred$arr_q50, minutes_words, character(1)),
     100 * pred$dep_p_on_time,
     ifelse(is.finite(pred$p_cancel), pct_text(pred$p_cancel), "Unavailable")
-  )
-
-  plot_ly(pred, x = ~hour) |>
+  ))
+  
+  best_hover <- hover[pred$hour == best_row$hour][1]
+  sel_hover  <- hover[sel_idx]
+  
+  plot_ly(regular, x = ~hour) |>
     add_trace(
       y = ~I(100 * arr_p_on_time),
       type = "scatter", mode = "lines+markers", name = "On-time arrival",
       line = list(color = "#3F7CAC", width = 3.5, shape = "spline"),
       fill = "tozeroy", fillcolor = "rgba(145, 229, 246, 0.28)",
-      text = hover, hoverinfo = "text"
+      text = unname(hover[pred$is_regular_hour]), hoverinfo = "text"
     ) |>
     add_markers(
-      x = selected_row$hour, y = 100 * selected_row$arr_p_on_time,
+      x = unname(selected_row$hour), y = unname(100 * selected_row$arr_p_on_time),
       name = "Your flight", marker = list(size = 13, color = "#A9714B", symbol = "diamond"),
-      text = hover[selected_row$hour + 1], hoverinfo = "text"
+      text = sel_hover, hoverinfo = "text"
     ) |>
     add_markers(
-      x = best_row$hour, y = 100 * best_row$arr_p_on_time,
+      x = unname(best_row$hour), y = unname(100 * best_row$arr_p_on_time),
       name = "Best window", marker = list(size = 14, color = "#214E34", symbol = "star",
-                                           line = list(color = "#F7EE7F", width = 2)),
-      text = hover[best_row$hour + 1], hoverinfo = "text"
+                                          line = list(color = "#F7EE7F", width = 2)),
+      text = best_hover, hoverinfo = "text"
     ) |>
     layout(
       xaxis = list(
-        title = "Departure time",
-        tickmode = "array", tickvals = 0:23, ticktext = pred$time_label,
-        range = c(-0.5, 23.5), gridcolor = "#f1f5f9"
+        title = "Departure time (regular operating hours, 06:00–23:00)",
+        tickmode = "array",
+        tickvals = unname(pred$hour),
+        ticktext = unname(pred$time_label),
+        range = c(min(pred$hour) - 0.5, max(pred$hour) + 0.5),
+        gridcolor = "#f1f5f9"
       ),
       yaxis = list(title = "On-Time Arrival Probability (%)", rangemode = "tozero", gridcolor = "#f1f5f9"),
       shapes = list(list(
-        type = "line", x0 = selected_hour, x1 = selected_hour,
+        type = "line", x0 = unname(selected_row$hour), x1 = unname(selected_row$hour),
         y0 = 0, y1 = 1, yref = "paper",
         line = list(color = "#A9714B", dash = "dash", width = 1.5)
       )),
       annotations = list(
-        list(x = selected_hour, y = 1, yref = "paper", text = "Your flight", showarrow = FALSE,
+        list(x = unname(selected_row$hour), y = 1, yref = "paper", text = "Your flight", showarrow = FALSE,
              yanchor = "bottom", font = list(color = "#A9714B")),
-        list(x = best_row$hour, y = 100 * best_row$arr_p_on_time, text = "Best window",
+        list(x = unname(best_row$hour), y = unname(100 * best_row$arr_p_on_time), text = "Best window",
              showarrow = TRUE, arrowhead = 2, ax = 0, ay = -35,
              bgcolor = "#F7EE7F", font = list(color = "#214E34"))
       ),
@@ -1556,73 +1568,77 @@ server <- function(input, output, session) {
     sweep_24h_predictions(user_flight_details())
   })
 
-  output$best_time_ui <- renderUI({
-    pred <- sweep_pred()
-    details <- user_flight_details()
-    selected_hour <- to_hour(parse_hhmm(details$dep_time))
-    selected_index <- which.min(abs(pred$hour - selected_hour))
-    daytime <- pred %>% filter(hour >= 5, hour <= 22)
-    best_pool <- if (nrow(daytime)) daytime else pred
-    best_index <- which.max(best_pool$arr_p_on_time)
-    best <- best_pool[best_index, , drop = FALSE]
-    selected <- pred[selected_index, , drop = FALSE]
-    gain_pp <- 100 * (best$arr_p_on_time - selected$arr_p_on_time)
-
-    daytime_pool <- pred %>% filter(hour >= 5, hour <= 16)
-    best_day <- if (nrow(daytime_pool)) daytime_pool[which.max(daytime_pool$arr_p_on_time), , drop = FALSE] else best
-    worst <- pred[which.min(pred$arr_p_on_time), , drop = FALSE]
-    swing <- max(pred$arr_p_on_time) - min(pred$arr_p_on_time)
-
-    tagList(
-      layout_columns(
-        col_widths = c(6, 6),
-        div(
-          class = "headline-block",
-          h5("Your Selected Departure"),
-          div(details$dep_time, class = "big-text"),
-          big_number(sprintf("%.0f%% on time", 100 * selected$arr_p_on_time)),
-          small_text(sprintf("Estimated arrival: %s", minutes_words(selected$arr_q50)))
-        ),
-        div(
-          class = "headline-block headline-right",
-          h5("Optimal Departure Window"),
-          div(best$time_label, class = "big-text"),
-          big_number(sprintf("%.0f%% on time", 100 * best$arr_p_on_time)),
-          small_text(sprintf("%.1f percentage-point gain over your selected time", gain_pp))
+output$best_time_ui <- renderUI({
+  pred <- sweep_pred()
+  details <- user_flight_details()
+  selected_hour <- to_hour(parse_hhmm(details$dep_time))
+  selected_index <- which.min(abs(pred$hour - selected_hour))
+  selected <- pred[selected_index, , drop = FALSE]
+  
+  regular <- pred %>% filter(is_regular_hour)
+  best <- regular[which.max(regular$arr_p_on_time), , drop = FALSE]
+  gain_pp <- 100 * (best$arr_p_on_time - selected$arr_p_on_time)
+  
+  daytime_pool <- regular %>% filter(hour >= 6, hour <= 16)
+  best_day <- if (nrow(daytime_pool)) daytime_pool[which.max(daytime_pool$arr_p_on_time), , drop = FALSE] else best
+  worst <- regular[which.min(regular$arr_p_on_time), , drop = FALSE]
+  swing <- max(regular$arr_p_on_time) - min(regular$arr_p_on_time)
+  
+  tagList(
+    layout_columns(
+      col_widths = c(6, 6),
+      div(
+        class = "headline-block",
+        h5("Your Selected Departure"),
+        div(details$dep_time, class = "big-text"),
+        big_number(sprintf("%.0f%% on time", 100 * selected$arr_p_on_time)),
+        small_text(sprintf("Estimated arrival: %s", minutes_words(selected$arr_q50)))
+      ),
+      div(
+        class = "headline-block headline-right",
+        h5("Optimal Departure Window"),
+        div(best$time_label, class = "big-text"),
+        big_number(sprintf("%.0f%% on time", 100 * best$arr_p_on_time)),
+        small_text(
+          if (gain_pp <= 0.05) "Your selected departure is already in the best window"
+          else sprintf("%.1f percentage-point gain over your selected time", gain_pp)
         )
-      ),
-      hr(),
-      h5("On-time arrival chance by departure hour"),
-      plotlyOutput("time_of_day_plot", height = "320px"),
-      hr(),
-      layout_columns(
-        col_widths = c(4, 4, 4),
-        small_text(strong("Best daytime option"), br(), best_day$time_label,
-                   " — ", sprintf("%.0f%% on time", 100 * best_day$arr_p_on_time)),
-        small_text(strong("Lowest on-time window"), br(), worst$time_label,
-                   " — ", sprintf("%.0f%% on time", 100 * worst$arr_p_on_time)),
-        small_text(strong("Daily swing"), br(), sprintf("%.1f percentage points", 100 * swing),
-                   " between the best and worst hours.")
-      ),
-      accordion(
-        open = FALSE,
-        accordion_panel(
-          "How to interpret these estimates",
-          icon = icon("circle-question"),
-          tags$ul(
-            tags$li(tags$strong("24-hour comparison: "),
-                    "shows how on-time arrival odds change across every departure hour on the selected date while keeping the same scheduled flight duration."),
-            tags$li(tags$strong("Optimal departure window: "),
-                    "highlights the daytime hour from 05:00 to 22:00 with the highest historical on-time arrival probability."),
-            tags$li(tags$strong("Daily swing: "),
-                    "the percentage-point difference between the best and worst departure hours of the day."),
-            tags$li(tags$strong("Historical basis: "),
-                    "based on historical flight patterns from September to December, 2023–2025, not live airline schedules or seat availability.")
-          )
+      )
+    ),
+    hr(),
+    h5("On-time arrival chance by departure hour (06:00–23:00)"),
+    plotlyOutput("time_of_day_plot", height = "320px"),
+    hr(),
+    layout_columns(
+      col_widths = c(4, 4, 4),
+      small_text(strong("Best daytime option"), br(), best_day$time_label,
+                 " — ", sprintf("%.0f%% on time", 100 * best_day$arr_p_on_time)),
+      small_text(strong("Lowest on-time window"), br(), worst$time_label,
+                 " — ", sprintf("%.0f%% on time", 100 * worst$arr_p_on_time)),
+      small_text(strong("Daily swing"), br(), sprintf("%.1f percentage points", 100 * swing),
+                 " between the best and worst regular hours.")
+    ),
+    accordion(
+      open = FALSE,
+      accordion_panel(
+        "How to interpret these estimates",
+        icon = icon("circle-question"),
+        tags$ul(
+          tags$li(tags$strong("Hourly comparison (06:00–23:00): "),
+                  "shows how on-time arrival odds change across regular departure hours on the selected date while keeping the same scheduled flight duration. Early-morning overnight hours (00:00–05:00) are excluded because very few flights operate then."),
+          tags$li(tags$strong("Optimal departure window: "),
+                  "highlights the hour between 06:00 and 23:00 with the highest historical on-time arrival probability."),
+          tags$li(tags$strong("Daily swing: "),
+                  "the percentage-point difference between the best and worst departure hours in the 06:00–23:00 window."),
+          tags$li(tags$strong("Historical basis: "),
+                  "based on historical flight patterns from September to December, 2023–2025, not live airline schedules or seat availability.")
         )
       )
     )
-  })
+  )
+})
+
+
 
   output$time_of_day_plot <- renderPlotly({
     pred <- sweep_pred()
@@ -1771,85 +1787,115 @@ server <- function(input, output, session) {
   })
   
   output$taxi_prediction_ui <- renderUI({
-    tp <- taxi_pred()
-    
-    risk_tier <- if (tp$p_any_long >= 0.25 || (tp$total_q50 - tp$total_typ_all) >= 6) {
-      list(label = "Elevated taxi delay factor", cls = "risk-pill-high")
-    } else if (tp$p_any_long >= 0.12 || (tp$total_q50 - tp$total_typ_all) >= 2.5) {
-      list(label = "Moderate taxi delay factor", cls = "risk-pill-mod")
-    } else {
-      list(label = "Low taxi delay factor", cls = "risk-pill-low")
-    }
-    
-    cmp_words <- function(diff_val, apt) {
-      if (abs(diff_val) < 0.5) sprintf("Right on %s's typical median", apt)
-      else if (diff_val > 0) sprintf("+%.1f min longer than %s median", diff_val, apt)
-      else sprintf("%.1f min faster than %s median", abs(diff_val), apt)
-    }
-    
-    tagList(
+  tp <- taxi_pred()
+  
+  diff_out <- tp$out$q50 - tp$typ_out_all
+  diff_in  <- tp$in_pred$q50 - tp$typ_in_all
+  total_diff <- tp$total_q50 - tp$total_typ_all
+  
+  risk_tier <- if (total_diff >= 6 || diff_out >= 5 || diff_in >= 4) {
+    list(label = "Elevated taxi time", cls = "risk-pill-high")
+  } else if (total_diff >= 2.5 || diff_out >= 2 || diff_in >= 1.5) {
+    list(label = "Moderate taxi time", cls = "risk-pill-mod")
+  } else {
+    list(label = "Typical taxi time", cls = "risk-pill-low")
+  }
+  
+  cmp_words <- function(diff_val, apt) {
+    if (abs(diff_val) < 0.5) sprintf("Right on %s's typical median", apt)
+    else if (diff_val > 0) sprintf("+%.1f min longer than %s median", diff_val, apt)
+    else sprintf("%.1f min faster than %s median", abs(diff_val), apt)
+  }
+  
+  tagList(
+    div(
+      class = "taxi-banner",
       div(
-        class = "taxi-banner",
+        style = "display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;",
         div(
-          style = "display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;",
-          div(
-            span(risk_tier$label, class = risk_tier$cls),
-            span(style = "margin-left: 10px; font-weight: 600; color: #214E34;",
-                 sprintf("Estimated total ground taxi: %.0f min (network typical: %.0f min)",
-                         tp$total_q50, tp$total_typ_all))
-          ),
-          div(
-            class = "small-muted", style = "margin: 0;",
-            HTML(sprintf("Chance of abnormally long taxi on either end: <strong>%s</strong>", pct_text(tp$p_any_long))),
-            info_icon("Probability that taxi-out exceeds 30 min at origin or taxi-in exceeds 20 min at destination.")
+          span(risk_tier$label, class = risk_tier$cls),
+          span(
+            style = "margin-left: 10px; font-weight: 600; color: #214E34;",
+            sprintf(
+              "Estimated total ground taxi: %.0f min (network typical: %.0f min)",
+              tp$total_q50, tp$total_typ_all
+            )
           )
-        )
-      ),
-      layout_columns(
-        col_widths = c(6, 6),
-        div(
-          class = "headline-block",
-          h5(sprintf("Chance of long taxi-out at %s (>30 min)", tp$origin)),
-          div(pct_text(tp$p_long_out), class = "big-number",
-              style = if (tp$p_long_out >= 0.15) "color: #A9714B;" else "color: #3F7CAC;"),
-          p(style = "font-size: 1.15rem; font-weight: 700; color: #214E34; margin: 4px 0 2px;",
-            sprintf("Estimated taxi-out: %.1f min (range: %.0f–%.0f min)", tp$out$q50, tp$out$q05, tp$out$q95)),
-          small_text(sprintf("%s (%.0f min) · Network median: %.0f min",
-                             cmp_words(tp$out$q50 - tp$typ_out_apt, tp$origin), tp$typ_out_apt, tp$typ_out_all))
         ),
         div(
-          class = "headline-block headline-right",
-          h5(sprintf("Chance of long taxi-in at %s (>20 min)", tp$destination)),
-          div(pct_text(tp$p_long_in), class = "big-number",
-              style = if (tp$p_long_in >= 0.15) "color: #A9714B;" else "color: #3F7CAC;"),
-          p(style = "font-size: 1.15rem; font-weight: 700; color: #214E34; margin: 4px 0 2px;",
-            sprintf("Estimated taxi-in: %.1f min (range: %.0f–%.0f min)", tp$in_pred$q50, tp$in_pred$q05, tp$in_pred$q95)),
-          small_text(sprintf("%s (%.0f min) · Network median: %.0f min",
-                             cmp_words(tp$in_pred$q50 - tp$typ_in_apt, tp$destination), tp$typ_in_apt, tp$typ_in_all))
+          class = "small-muted", style = "margin: 0;",
+          HTML(sprintf("Approx. chance of long taxi on either end: <strong>%s</strong>", pct_text(tp$p_any_long))),
+          info_icon("Approximated from the predicted 5th, 50th, and 95th percentiles assuming a log-normal spread (taxi-out > 30 min or taxi-in > 20 min).")
+        )
+      )
+    ),
+    layout_columns(
+      col_widths = c(6, 6),
+      div(
+        class = "headline-block",
+        h5(sprintf("Estimated taxi-out at %s", tp$origin)),
+        div(sprintf("%.0f min", round(tp$out$q50)), class = "big-text"),
+        small_text(
+          sprintf("Likely range: %.0f–%.0f min", tp$out$q05, tp$out$q95),
+          info_icon("This is a 90% prediction interval: the predicted 5th to 95th percentiles from quantile regression.")
+        ),
+        small_text(
+          sprintf(
+            "%s (%.0f min) · Network median: %.0f min",
+            cmp_words(tp$out$q50 - tp$typ_out_apt, tp$origin),
+            tp$typ_out_apt, tp$typ_out_all
+          )
+        ),
+        small_text(
+          HTML(sprintf("Approx. chance of &gt; 30 min: <strong>%s</strong>", pct_text(tp$p_long_out))),
+          info_icon("Approximated from the predicted percentiles using a log-normal tail.")
         )
       ),
-      hr(),
-      h5("Predicted taxi duration & likely range (5th–95th percentile)"),
-      plotlyOutput("taxi_interval_plot", height = "250px"),
-      accordion(
-        open = FALSE,
-        accordion_panel(
-          "How to interpret these taxi estimates",
-          icon = icon("circle-question"),
-          tags$ul(
-            tags$li(tags$strong("Estimated taxi-out & taxi-in: "),
-                    "predicted median durations from quantile regression; half of similar flights taxi faster and half slower."),
-            tags$li(tags$strong("Likely range (blue bar): "),
-                    "predicted 5th to 95th percentile interval; about 90% of similar flights fall inside."),
-            tags$li(tags$strong("Long-taxi thresholds: "),
-                    "taxi-out over 30 minutes can signal departure runway congestion; taxi-in over 20 minutes adds directly to gate arrival delay."),
-            tags$li(tags$strong("Historical basis: "),
-                    "estimates use historical flights from September to December, 2023–2025, not live airport ground conditions.")
+      div(
+        class = "headline-block headline-right",
+        h5(sprintf("Estimated taxi-in at %s", tp$destination)),
+        div(sprintf("%.0f min", round(tp$in_pred$q50)), class = "big-text"),
+        small_text(
+          sprintf("Likely range: %.0f–%.0f min", tp$in_pred$q05, tp$in_pred$q95),
+          info_icon("This is a 90% prediction interval: the predicted 5th to 95th percentiles from quantile regression.")
+        ),
+        small_text(
+          sprintf(
+            "%s (%.0f min) · Network median: %.0f min",
+            cmp_words(tp$in_pred$q50 - tp$typ_in_apt, tp$destination),
+            tp$typ_in_apt, tp$typ_in_all
           )
+        ),
+        small_text(
+          HTML(sprintf("Approx. chance of &gt; 20 min: <strong>%s</strong>", pct_text(tp$p_long_in))),
+          info_icon("Approximated from the predicted percentiles using a log-normal tail.")
+        )
+      )
+    ),
+    hr(),
+    h5("Predicted taxi duration & likely range (5th–95th percentile)"),
+    plotlyOutput("taxi_interval_plot", height = "250px"),
+    accordion(
+      open = FALSE,
+      accordion_panel(
+        "How to interpret these taxi estimates",
+        icon = icon("circle-question"),
+        tags$ul(
+          tags$li(tags$strong("Estimated taxi-out & taxi-in: "),
+                  "predicted median durations from quantile regression; half of similar flights taxi faster and half slower."),
+          tags$li(tags$strong("Likely range (blue bar): "),
+                  "predicted 5th to 95th percentile interval; about 90% of similar flights fall inside."),
+          tags$li(tags$strong("Approx. chance of long taxi: "),
+                  "an approximate tail probability interpolated from the 5th, 50th, and 95th percentiles. Taxi-out over 30 minutes can signal departure runway congestion; taxi-in over 20 minutes adds directly to gate arrival delay."),
+          tags$li(tags$strong("Historical basis: "),
+                  "estimates use historical flights from September to December, 2023–2025, not live airport ground conditions.")
         )
       )
     )
-  })
+  )
+})
+  
+  
   
   output$taxi_interval_plot <- renderPlotly({
     tp <- taxi_pred()
