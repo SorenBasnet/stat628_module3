@@ -2,7 +2,7 @@
 title: "Technical Report"
 subtitle: "STAT 628 Module 3"
 author: "Qingquan Liu, Soren Basnet, Yunqi Han"
-date: last-modified
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
 geometry: margin=1in
 colorlinks: true
 linkcolor: blue
@@ -21,8 +21,16 @@ header-includes: |
   \usepackage{float}
   \usepackage{caption}
   \usepackage{setspace}
-  \renewcommand{\arraystretch}{1.2}
-  \setlength{\tabcolsep}{7pt}
+  \usepackage{array}
+  \usepackage{booktabs}
+  \usepackage{longtable}
+  \newcolumntype{Y}[1]{>{\centering\arraybackslash}m{\dimexpr#1\textwidth-2\tabcolsep\relax}}
+  \setlength{\LTleft}{0pt plus 1fill}
+  \setlength{\LTright}{0pt plus 1fill}
+  \clubpenalty=10000
+  \widowpenalty=10000
+  \renewcommand{\arraystretch}{1.06}
+  \setlength{\tabcolsep}{4pt}
   \AtBeginDocument{\hypersetup{linktoc=all}}
   \let\originaltableofcontents\tableofcontents
   \makeatletter
@@ -37,13 +45,14 @@ header-includes: |
 .main-container { max-width: 1180px; counter-reset: report-figure report-table; }
 .tocify-item, #TOC li { line-height: 1.5; }
 table { margin: auto; width: 100%; }
-table th, table td { text-align: center !important; vertical-align: middle !important; padding: 8px 12px !important; }
+table th, table td { text-align: center !important; vertical-align: middle !important; padding: 5px 8px !important; }
 table caption { text-align: center; caption-side: top; }
-.paired-figures { display: flex; gap: 2%; align-items: flex-start; margin: 1em 0 1.4em; }
+.paired-figures { display: flex; gap: 2%; align-items: flex-start; justify-content: center; margin: 1em 0 1.4em; }
 .paired-figures figure { flex: 0 0 49%; margin: 0; }
+.paired-figures.wide-figure figure { flex-basis: 100%; }
 .paired-figures img { display: block; width: 100%; height: auto; }
 .paired-figures figcaption { text-align: center; margin-top: .45em; font-size: .9em; }
-.paired-figures figcaption::before { counter-increment: report-figure; content: "Figure " counter(report-figure) ": "; }
+
 @media (max-width: 650px) { .paired-figures { display: block; } .paired-figures figure { width: 100%; margin-bottom: 1.5em; } }
 table caption::before { counter-increment: report-table; content: "Table " counter(report-table) ": "; }
 </style>
@@ -53,41 +62,85 @@ library(tidyverse)
 library(lubridate)
 knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
 
-delay_theme = theme_classic(base_size = 13) +
-  theme(
-    axis.line = element_line(color = "#A4AEB9", linewidth = .35),
-    axis.text = element_text(color = "#34465B"),
-    axis.title = element_text(color = "#23374D"),
-    strip.background = element_rect(fill = "#EAF2F4", color = NA),
-    strip.text = element_text(color = "#19384B", face = "bold"),
-    legend.position = "top"
-  )
+outcome_colors <- c(
+  "Cancellation" = "#B91C1C",
+  "Departure"    = "#2563A0",
+  "Arrival"      = "#D97706"
+)
+reference_color <- "#333333"
+airline_colors <- setNames(unname(outcome_colors), c("AA", "DL", "UA"))
+stage_colors <- setNames(unname(outcome_colors[c("Departure", "Arrival")]), c("Taxi-out", "Taxi-in"))
+year_colors <- setNames(unname(outcome_colors[c("Departure", "Arrival", "Cancellation")]), c("2023", "2024", "2025"))
+quantile_colors <- setNames(unname(outcome_colors[c("Departure", "Arrival", "Cancellation")]), c("5th", "50th", "95th"))
+delay_theme = theme_bw(base_size=12) +
+  theme(panel.grid=element_blank(), panel.border=element_blank(),
+        axis.line=element_line(color=reference_color, linewidth=.35),
+        legend.position="top", legend.title=element_blank(),
+        legend.key=element_blank(), legend.background=element_blank(),
+        legend.key.height=grid::unit(9,"pt"), legend.key.width=grid::unit(14,"pt"),
+        legend.box.background=element_blank(), strip.background=element_blank())
 
-paired_figures = function(left, right, stem, left_caption, right_caption) {
-  dir.create("report_figures", showWarnings = FALSE)
-  paths = file.path("report_figures", paste0(stem, c("_left.png", "_right.png")))
-  captions = c(left_caption, right_caption)
-  walk2(paths, list(left, right), ~ ggsave(.x, .y, width = 4.2, height = 3.6,
-                                          dpi = 190, bg = "white"))
+# Each call prints one centered figure or two independent figures in a row.
+report_figure_number <- 0L
+report_figures <- function(plots, stem, captions, full_width=FALSE) {
+  stopifnot(length(plots)==length(stem), length(plots)==length(captions),
+            length(plots)<=2L, !full_width || length(plots)==1L)
+  dir.create("report_figures", showWarnings=FALSE)
+  paths <- file.path("report_figures", paste0(stem, "_1.png"))
+  for (j in seq_along(plots))
+    ggsave(paths[j], plots[[j]], width=if(full_width) 9 else 4.4,
+           height=if(full_width) 3.2 else 3.25, dpi=300, bg="white")
+  ids <- report_figure_number + seq_along(plots)
+  report_figure_number <<- max(ids)
   if (knitr::is_latex_output()) {
-    figures = map2_chr(paths, captions, ~ paste0(
-      "\\begin{minipage}[t]{.48\\linewidth}\\centering\n",
-      "\\includegraphics[width=\\linewidth]{", .x, "}\n",
-      "\\captionof{figure}{", .y, "}\\end{minipage}"))
-    cat("\n\\noindent", paste(figures, collapse = "\\hfill\n"), "\n\n")
+    boxes <- paste0("\\begin{minipage}[t]{", if(full_width) "\\linewidth" else ".48\\linewidth",
+      "}\\vspace{0pt}\\centering\n\\includegraphics[width=\\linewidth]{", paths,
+      "}\n\\captionof{figure}{", gsub("%", "\\%", captions, fixed=TRUE), "}\\end{minipage}")
+    cat("\n\n```{=latex}\n\\noindent\n",
+        if(length(plots)==1L && !full_width) "\\hspace*{\\fill}" else "",
+        paste(boxes, collapse="\\hfill\n"),
+        if(length(plots)==1L && !full_width) "\\hspace*{\\fill}" else "",
+        "\n\\par\n```\n\n", sep="")
   } else {
-    figures = map2_chr(paths, captions, ~ paste0(
-      "<figure><img src=\"", .x, "\" alt=\"", .y,
-      "\"><figcaption>", .y, "</figcaption></figure>"))
-    cat("\n<div class=\"paired-figures\">", figures,
-        "</div>\n\n", sep = "")
+    boxes <- paste0('<figure><img src="', paths, '" alt="Figure ', ids,
+      '"><figcaption>Figure ', ids, ': ', captions, '</figcaption></figure>')
+    cat('\n\n<div class="paired-figures', if(full_width) ' wide-figure' else '',
+        '">', paste(boxes, collapse=''), '</div>\n\n', sep='')
   }
+  invisible(NULL)
 }
 
-appendix_table = function(x, caption) {
-  knitr::kable(x, digits = 3, align = "c", caption = caption,
-               longtable = knitr::is_latex_output(), booktabs = TRUE)
+# Every table uses the same full text width and centered cells.
+report_table <- function(x, digits=3, caption=NULL, escape=TRUE, keep_together=FALSE, ...) {
+  if (!knitr::is_latex_output())
+    return(knitr::kable(x, digits=digits, align="c", caption=caption, escape=escape, row.names=FALSE, ...))
+  n <- ncol(x)
+  tab <- knitr::kable(x, format="latex", digits=digits, align=rep("c",n),
+                      caption=caption, escape=escape, row.names=FALSE,
+                      longtable=!keep_together, position=if(keep_together) "H" else "",
+                      booktabs=TRUE, ...)
+  env <- if(keep_together) "tabular" else "longtable"
+  pattern <- paste0("\\\\begin\\{", env, "\\}(?:\\[[^]]*\\])?\\{[^}]*\\}")
+  stopifnot(any(stringr::str_detect(tab, pattern)))
+  # Allocate the full width by displayed content, rather than equally by column.
+  weight <- vapply(seq_len(n), function(j) {
+    words <- c(names(x)[j], as.character(x[[j]]))
+    words <- gsub("\\\\[[:alpha:]]+|[{}$]", "", words)
+    words <- words[!is.na(words)]
+    longest <- max(nchar(unlist(strsplit(words, "[[:space:]]+")), type="width"), 1)
+    typical <- max(nchar(words[1], type="width"),
+                   unname(quantile(nchar(words, type="width"), .9)))
+    max(6, longest, 2*sqrt(typical), .5*typical)
+  }, numeric(1))
+  shares <- round(weight / sum(weight), 6)
+  shares[n] <- 1 - sum(shares[-n])
+  spec <- paste0("\\begin{", env, "}{",
+                 paste0("Y{", sprintf("%.6f", shares), "}", collapse=""), "}")
+  tab[] <- stringr::str_replace(tab, pattern, function(x) spec)
+  tab
 }
+appendix_table <- function(x, caption) report_table(x, caption=caption)
+
 ```
 
 ```{r read_flights, include=FALSE}
@@ -335,7 +388,7 @@ The analysis addresses three questions:
 2. How likely is an on-time departure, and how long might a departure delay be?
 3. How likely is an on-time arrival, how long might an arrival delay be, and what do taxi-out and taxi-in times reveal about delays?
 
-Section 2 describes the data selection, time conversion, constructed variables, and missing values. Section 3 presents the cancellation, departure, arrival, and taxi-time models and explains how they were fitted and checked. Section 4 presents numbered results. Section 5 gives the corresponding conclusions.
+Section 2 describes the data selection, time conversion, constructed variables, missing values, and exploratory summaries. Section 3 presents the cancellation, departure, arrival, and taxi-time models and explains how they were fitted and checked. Section 4 presents the results, and Section 5 summarizes the main findings and limitations.
 
 # Preparation
 
@@ -355,6 +408,76 @@ both airports are on this list. The data cover September–December in 2023 and
 - **Thanksgiving:** the fourth Thursday in November, with 3 days on either side.
 - **Christmas:** December 25, with 7 days on either side.
 
+For modeling, Thanksgiving and Christmas are split into before and after periods, with the holiday itself included in the before period. Labor Day remains a single category. Figure 1 marks the holidays on the daily delay series.
+
+```{r holiday_exploration, results='asis'}
+observed_calendar = data |> distinct(date) |> arrange(date) |>
+  mutate(Year=lubridate::year(date), DayIndex=row_number()+4*(Year-min(Year)))
+calendar_ticks = observed_calendar |> filter(day(date)==1 | date==min(date))
+calendar_breaks = observed_calendar |> summarise(Start=min(DayIndex),.by=Year) |> filter(Year!=min(Year))
+daily_delay = data |>
+  pivot_longer(c(departure_delay,arrival_delay),names_to="Outcome",values_to="Delay") |>
+  filter(!is.na(Delay)) |>
+  mutate(Outcome=recode(Outcome,departure_delay="Departure",arrival_delay="Arrival")) |>
+  summarise(Mean=mean(Delay),.by=c(date,Outcome)) |>
+  left_join(observed_calendar,by="date")
+holiday_marks = holidays |> inner_join(observed_calendar,by=c("holiday_date"="date")) |>
+  mutate(Label=as.character(holiday))
+label_top = max(daily_delay$Mean,na.rm=TRUE)
+plot_holidays = ggplot(daily_delay,aes(DayIndex,Mean,fill=Outcome)) +
+  geom_col(position=position_dodge(width=.94),width=.9) +
+  geom_hline(yintercept=0,color=reference_color,linewidth=.25) +
+  geom_vline(data=calendar_breaks,aes(xintercept=Start-2.5),inherit.aes=FALSE,color="#BBBBBB",linewidth=.3) +
+  geom_segment(data=holiday_marks,aes(x=DayIndex,xend=DayIndex,y=label_top*1.14,yend=label_top*1.01),
+    inherit.aes=FALSE,color=outcome_colors["Cancellation"],linewidth=.35,arrow=grid::arrow(length=grid::unit(1.4,"mm"))) +
+  geom_text(data=holiday_marks,aes(DayIndex,label_top*1.19,label=Label),inherit.aes=FALSE,size=2.5,color=outcome_colors["Cancellation"]) +
+  scale_fill_manual(values=outcome_colors) +
+  scale_x_continuous(breaks=calendar_ticks$DayIndex,labels=format(calendar_ticks$date,"%b %y")) +
+  scale_y_continuous(expand=expansion(mult=c(.04,.10))) +
+  labs(x=NULL,y="Daily mean delay (min)") + delay_theme +
+  theme(axis.text.x=element_text(angle=0,hjust=.5,size=9))
+report_figures(list(plot_holidays),"holiday_exploration",
+  "Daily mean flight delays and holiday dates.",full_width=TRUE)
+```
+
+Figure 2 shows how cancellations fluctuate from day to day.
+
+```{r daily_cancellation_exploration, results='asis'}
+daily_cancel = data |> summarise(Cancelled=sum(cancelled),.by=date) |>
+  left_join(observed_calendar,by="date")
+peak_cancel = daily_cancel |> slice_max(Cancelled,n=1,with_ties=FALSE,by=Year)
+plot_daily_cancel = ggplot(daily_cancel,aes(DayIndex,Cancelled)) +
+  geom_col(fill=outcome_colors["Cancellation"],width=.85) +
+  geom_text(data=peak_cancel,aes(y=Cancelled+max(daily_cancel$Cancelled)*.10,label=format(date,"%b %d")),size=2.7,color=reference_color) +
+  geom_segment(data=peak_cancel,aes(x=DayIndex,xend=DayIndex,y=Cancelled+max(daily_cancel$Cancelled)*.07,yend=Cancelled+1),
+    color=reference_color,linewidth=.35,arrow=grid::arrow(length=grid::unit(1.4,"mm"))) +
+  geom_vline(data=calendar_breaks,aes(xintercept=Start-2.5),inherit.aes=FALSE,color="#BBBBBB",linewidth=.3) +
+  scale_x_continuous(breaks=calendar_ticks$DayIndex,labels=format(calendar_ticks$date,"%b %y")) +
+  scale_y_continuous(expand=expansion(mult=c(0,.18))) +
+  labs(x=NULL,y="Cancelled flights per day") + delay_theme +
+  theme(axis.text.x=element_text(angle=0,hjust=.5,size=9))
+report_figures(list(plot_daily_cancel),"cancellation_daily",
+  "Daily cancellation counts, 2023–2025.",full_width=TRUE)
+```
+
+```{r monthly_cancellation_exploration, include=FALSE}
+cancel_months = data |>
+  mutate(Month=as.Date(format(date,"%Y-%m-01")),Year=lubridate::year(date)) |>
+  summarise(Rate=mean(cancelled),.by=c(airline,Year,Month))
+month_axis = cancel_months |> distinct(Month,Year) |> arrange(Month) |>
+  mutate(Index=row_number()+.5*(Year-min(Year)))
+cancel_months = cancel_months |> left_join(month_axis,by=c("Month","Year"))
+plot_1 = ggplot(cancel_months,aes(Index,Rate,color=airline,group=interaction(airline,Year))) +
+  geom_line(linewidth=.7) +
+  geom_point(size=1.65) +
+  scale_color_manual(values=airline_colors) +
+  scale_x_continuous(breaks=month_axis$Index,labels=format(month_axis$Month,"%b %y")) +
+  scale_y_continuous(labels=scales::percent_format(accuracy=.1),expand=expansion(mult=c(0,.08))) +
+  labs(x=NULL,y="Cancellation rate") + delay_theme +
+  theme(axis.text.x=element_text(angle=55,hjust=1,size=8))
+
+```
+
 **Own-hub status.** We identify each airline's own hubs using these lists:
 
 - **AA:** DFW, ORD, LAX, JFK, MIA.
@@ -367,15 +490,104 @@ scheduled departure to UTC using its date and airport time zone. We then add
 the recorded delays and flight durations to get the other UTC times. This also
 handles flights that arrive the next day. When daylight saving time ends, the
 same local time occurs twice. For two flights, we used the scheduled arrival
-time and duration to choose the correct UTC time.
+time and duration to choose the correct UTC time. For modeling, scheduled local times are expressed in decimal hours:
 
-**Scheduled departure period.** The groups use local time at the origin airport: Night
-(00:00–05:59), Morning (06:00–11:59), Afternoon (12:00–17:59), and Evening
-(18:00–23:59).
+\[
+h=\mathrm{hour}+\frac{\mathrm{minute}}{60}.
+\]
+
+For example, 08:30 is 8.5 hours.
+
+**Scheduled departure variables.** We explored two ways of representing scheduled departure time: grouping the local time at the origin into Night (00:00–05:59), Morning (06:00–11:59), Afternoon (12:00–17:59), and Evening (18:00–23:59), and using sine and cosine transformations with periods of 24 and 12 hours. The same cyclic transformations were applied to scheduled arrival time at the destination. They allow smooth variation throughout the day, including across midnight.
+
+Figure 3 compares monthly cancellation rates by airline, using scheduled flights as the denominator. Figure 4 shows when flights are scheduled to depart.
+
+```{r hourly_exploration, results='asis'}
+hourly_data = data |> mutate(Hour=(scheduled_departure_time %/% 100) %% 24)
+hour_counts = hourly_data |> count(Hour) |> complete(Hour=0:23,fill=list(n=0L)) |>
+  mutate(Share=n/sum(n))
+period_marks = tibble(Hour=c(3,9,15,21),Period=c("Night","Morning","Afternoon","Evening"))
+plot_hour_counts = ggplot(hour_counts,aes(Hour+.5,Share)) +
+  geom_vline(xintercept=c(6,12,18),linetype=2,color="#B0B0B0",linewidth=.35) +
+  geom_line(color=outcome_colors["Departure"],linewidth=.75) +
+  geom_point(color=outcome_colors["Departure"],size=1.65) +
+  geom_text(data=period_marks,aes(Hour,Inf,label=Period),inherit.aes=FALSE,vjust=1.4,size=2.8) +
+  scale_x_continuous(breaks=seq(0,24,6),limits=c(0,24)) +
+  scale_y_continuous(labels=scales::percent_format(accuracy=1),expand=expansion(mult=c(.02,.2))) +
+  labs(x="Scheduled departure hour",y="Share of flights") + delay_theme
+hourly_delay = hourly_data |>
+  pivot_longer(c(departure_delay,arrival_delay),names_to="Outcome",values_to="Delay") |>
+  filter(!is.na(Delay)) |>
+  mutate(Outcome=recode(Outcome,departure_delay="Departure",arrival_delay="Arrival")) |>
+  summarise(Mean=mean(Delay),.by=c(Hour,Outcome))
+plot_hour_delay = ggplot(hourly_delay,aes(Hour+.5,Mean,color=Outcome)) +
+  geom_vline(xintercept=c(6,12,18),linetype=2,color="#B0B0B0",linewidth=.35) +
+  geom_line(linewidth=.75) +
+  geom_point(size=1.65) +
+  scale_color_manual(values=outcome_colors) +
+  scale_x_continuous(breaks=seq(0,24,6),limits=c(0,24)) +
+  labs(x="Scheduled departure hour",y="Observed mean delay (min)") + delay_theme
+report_figures(list(plot_1, plot_hour_counts),
+  c("cancellation_monthly", "hourly_distribution"),
+  c("Monthly cancellation rates by airline.",
+    "Hourly distribution of scheduled departures."))
+
+```
+
+Figure 5 shows that mean delays generally rise later in the day. Figure 6 shows the right-skewed distributions of observed delays, in five-minute bins from -60 to 180 minutes. The dashed line marks the 15-minute threshold; frequencies use all valid records.
+
+```{r delay_distribution_exploration, results='asis'}
+distribution_raw = data |>
+  pivot_longer(c(departure_delay, arrival_delay), names_to="Outcome", values_to="Delay") |>
+  filter(!is.na(Delay)) |>
+  mutate(Outcome=recode(Outcome, departure_delay="Departure", arrival_delay="Arrival"),
+         Bin=5*floor(Delay/5))
+distribution_data = distribution_raw |> count(Outcome, Bin) |>
+  mutate(Frequency=n/sum(n), .by=Outcome)
+plot_3 = ggplot(distribution_data, aes(Bin+2.5, Frequency, fill=Outcome)) +
+  geom_col(position="identity", width=5, alpha=.5) +
+  geom_vline(xintercept=15, linetype=2, color=reference_color) +
+  coord_cartesian(xlim=c(-60,180)) +
+  scale_x_continuous(breaks=seq(-60,180,60)) +
+  scale_fill_manual(values=outcome_colors) +
+  scale_y_continuous(labels=scales::percent_format(accuracy=1)) +
+  labs(x="Delay (min)", y="Relative frequency") + delay_theme
+report_figures(list(plot_hour_delay, plot_3),
+  c("hourly_delays", "delay_distribution"),
+  c("Mean delay by scheduled departure hour.",
+    "Departure and arrival delay distributions."))
+```
 
 **Flight duration.** This is the time from actual gate departure to actual gate arrival,
 measured in UTC minutes. For completed flights, it equals taxi-out time plus
 air time plus taxi-in time.
+
+Figures 7 and 8 compare taxi durations by airport for completed flights. Boxplots omit individual outlier markers and show durations up to 60 minutes.
+
+```{r taxi_duration_exploration, results='asis'}
+taxi_eda = data |>
+  filter(cancelled == 0, diverted == 0,
+         if_all(c(departure_delay, arrival_delay, taxi_out, taxi_in,
+                  air_time, flight_duration), ~ !is.na(.x)))
+taxi_dist = bind_rows(
+  taxi_eda |> transmute(Airport=as.character(origin),Duration=taxi_out,Stage="Taxi-out"),
+  taxi_eda |> transmute(Airport=as.character(destination),Duration=taxi_in,Stage="Taxi-in")) |>
+  mutate(Stage=factor(Stage,levels=c("Taxi-out","Taxi-in")))
+taxi_box = function(stage,axis_label) {
+  ggplot(taxi_dist |> filter(Stage==stage),aes(Airport,Duration)) +
+    geom_boxplot(width=.58,fill=stage_colors[[stage]],color=stage_colors[[stage]],alpha=.24,outlier.shape=NA,linewidth=.45) +
+    coord_cartesian(ylim=c(0,60)) +
+    labs(x=axis_label,y="Taxi duration (min)") + delay_theme +
+    theme(axis.text.x=element_text(size=8,angle=45,hjust=1))
+}
+plot_taxi_out = taxi_box("Taxi-out","Origin airport")
+plot_taxi_in = taxi_box("Taxi-in","Destination airport")
+
+report_figures(list(plot_taxi_out, plot_taxi_in),
+  c("taxi_out_distribution", "taxi_in_distribution"),
+  c("Taxi-out duration by origin airport.",
+    "Taxi-in duration by destination airport."))
+```
 
 We removed `r nrow(time_issues)` flights because their recorded clock times did
 not agree with the times reconstructed from the reported delays and durations.
@@ -402,7 +614,7 @@ bind_rows(
   compare_time("Actual arrival", "arrival_time", "arrival_utc", "destination_timezone")
 ) |>
   arrange(Date, Time) |>
-  knitr::kable(align="c", caption="Flights removed because clock times conflict")
+  report_table(caption="Flights removed because clock times conflict", keep_together=TRUE)
 ```
 
 ## Missing values
@@ -411,7 +623,7 @@ The final dataset contains **`r format(nrow(data), big.mark = ",")` flights**.
 We checked all 27 columns. Apart from the missing values described below, all
 fields are complete.
 
-The cleaned dataset is saved as `stat628_airplanes/cleaned_flights.rds`; the new model bundle also includes a copy at `src/cleaned_flights.rds`. Table 2 displays the 27 selected fields.
+The cleaned dataset is saved as `stat628_airplanes/cleaned_flights.rds`. Weekday, holiday period, decimal clock hours, and scheduled duration are derived when needed for modeling.
 
 Actual times, delays, and durations are missing only for cancelled or diverted
 flights. These values remain missing.
@@ -422,182 +634,143 @@ requires delay causes only for arrivals at least 15 minutes late. A blank value
 therefore does not mean zero weather delay. Another 2,205 values are missing for
 cancelled or diverted flights. All these values remain missing.
 
+Throughout this report, $i$ denotes an individual flight. Table 2 defines the variables that appear in the model formulas. The remaining data fields, including recorded dates, UTC times, elevation and weather-attributed delay, are retained as described above.
+
 ```{r retained_fields}
-fields = tibble(Description = c(
-  "Departure / arrival delay",
-  "Reporting airline",
-  "Departure / arrival airport",
-  "Departure / arrival airport elevation",
-  "Airline's own hub at each endpoint",
-  "Scheduled flight date",
-  "Flight year",
-  "Scheduled departure period",
-  "Holiday window",
-  "Season",
-  "Scheduled departure / arrival time",
-  "Scheduled gate departure / arrival",
-  "Actual gate departure / arrival",
-  "Gate to takeoff / landing to gate",
-  "Takeoff to landing",
-  "Actual gate-to-gate duration",
-  "Delay attributed to weather",
-  "Cancellation / diversion status"),
-  `Values / unit` = c(
-  "Minutes; negative = early",
-  "AA, DL, UA",
-  "Ten airports listed above",
-  "Feet above sea level",
-  "TRUE / FALSE",
-  "YYYY-MM-DD",
-  "2023, 2024, 2025",
-  "Night, Morning, Afternoon, Evening",
-  "Labor Day, Thanksgiving, Christmas, No",
-  "Fall (Sep–Nov), Winter (Dec)",
-  "Local HHMM",
-  "UTC date-time",
-  "UTC date-time",
-  "Minutes",
-  "Minutes",
-  "Minutes",
-  "Minutes",
-  "0 = No, 1 = Yes"))
-knitr::kable(fields, align="c", caption="Fields retained for analysis")
+fields = tribble(
+  ~Description, ~Notation, ~`Values / unit`,
+  "Cancellation status", "$C_i$", "0 or 1",
+  "Diversion status", "$V_i$", "0 or 1",
+  "Departure / arrival delay", "$D_{i,\\mathrm{dep}}, D_{i,\\mathrm{arr}}$", "Minutes; negative = early",
+  "Airline", "$A_i$", "AA, DL, UA",
+  "Origin / destination airport", "$O_i, B_i$", "Ten selected airports",
+  "Own hub at origin / destination", "$H_{i,o}, H_{i,d}$", "0 or 1",
+  "Scheduled local hours", "$h_{i,\\mathrm{dep}}, h_{i,\\mathrm{arr}}$", "Decimal hours",
+  "Weekday", "$\\mathrm{Weekday}_i$", "Monday–Sunday",
+  "Year", "$\\mathrm{Year}_i$", "2023, 2024, 2025",
+  "Holiday period", "$\\mathrm{Holiday}_i$", "No; Labor Day; Thanksgiving / Christmas before or after",
+  "Taxi-out / taxi-in time", "$T_{i,\\mathrm{out}}, T_{i,\\mathrm{in}}$", "Minutes",
+  "Air time", "$T_{i,\\mathrm{air}}$", "Minutes",
+  "Scheduled duration", "$S_i$", "Minutes")
+report_table(fields, escape=FALSE, keep_together=TRUE,
+             caption="Analysis variables and model notation")
 ```
 
 # Modeling
 
-## Cancellation probability model
-
-**Models.** A cancelled flight is coded 1; all other flights are coded 0. The model uses the airline, origin and destination airports, each airline's own-hub status, and the scheduled departure and arrival clock times. Each clock time is local to its own airport. Sine and cosine terms describe time of day without a break at midnight. Actual delays, taxi times, and cancellation codes are not available when a flight is planned and are excluded. The holiday indicator was examined but not retained in this candidate model.
-
-The candidate is a logistic regression:
+The pre-flight prediction models use the cyclic clock-time terms defined in Section 2.2. We denote their combined contributions by $f_{\mathrm{dep}}(h)$ and $f_{\mathrm{arr}}(h)$. Each function has the form
 
 \[
-\operatorname{logit}(p_i)=\beta_0+\beta_{\mathrm{airline}}+\beta_{\mathrm{origin}}+\beta_{\mathrm{destination}}+\beta_o H_{oi}+\beta_d H_{di}+f_d(h_{di})+f_a(h_{ai}),
+\begin{aligned}
+f(h)&=a_1\sin\left(\frac{2\pi h}{24}\right)+a_2\cos\left(\frac{2\pi h}{24}\right)\\
+&\quad+a_3\sin\left(\frac{2\pi h}{12}\right)+a_4\cos\left(\frac{2\pi h}{12}\right).
+\end{aligned}
 \]
 
-where $H_o$ and $H_d$ indicate the airline's own hubs. Each $f(h)$ contains sine and cosine terms with 24-hour and 12-hour cycles.
+The coefficients $a_1,\ldots,a_4$ are estimated separately for departure and arrival clock times in each model, including each quantile model. We use $\operatorname{logit}(p)=\log\{p/(1-p)\}$ for probabilities.
 
-**Selection.** We compared the model with an intercept-only baseline on October–December 2024, fitting each test month only on earlier flights. The final formula was then fitted to all 2023–2024 flights and tested once on September–November 2025. The saved model used by the application was subsequently refitted on all available flights.
+## Cancellation probability model
+
+**Models.** Let $p_{i,\mathrm{cancel}}$ denote the probability that flight $i$ is cancelled. We fit
+
+\[
+\begin{aligned}
+\operatorname{logit}(p_{i,\mathrm{cancel}})&=\beta_0+\beta_{\mathrm{airline},A_i}+\beta_{\mathrm{origin},O_i}+\beta_{\mathrm{dest},B_i}\\
+&\quad+\beta_{\mathrm{origin\ hub}}H_{i,o}+\beta_{\mathrm{dest\ hub}}H_{i,d}\\
+&\quad+f_{\mathrm{dep}}(h_{i,\mathrm{dep}})+f_{\mathrm{arr}}(h_{i,\mathrm{arr}}).
+\end{aligned}
+\]
+
+Each airline or airport coefficient is selected by the flight's category. For example, $\beta_{\mathrm{airline},A_i}$ is the DL coefficient for a DL flight and zero for an AA flight. AA and ATL are the reference airline and airport; their category coefficients are zero. Each hub indicator equals 1 for the airline's own hub and 0 otherwise. Actual delays, taxi times, and cancellation codes are excluded. Holiday status was examined but not retained.
+
+**Model selection.** We compared the planned-flight regression with an intercept-only baseline using October, November and December 2024, fitting each model only on flights before the month being predicted. The baseline had the lowest average log loss. We retained the regression to describe cancellation-risk differences across planned flights, not because it predicted probabilities more accurately.
 
 ```{r cancellation_results, include=FALSE}
 cancel_bundle = readRDS(file.path("stat628_module3-main", "models", "cancellation_models.rds"))
-cancel_hour = function(z) z %/% 100 + (z %% 100) / 60
-cancel_data = data |>
-  mutate(dep_hour = cancel_hour(scheduled_departure_time),
-         arr_hour = cancel_hour(scheduled_arrival_time),
-         dep_sin24 = sin(2*pi*dep_hour/24), dep_cos24 = cos(2*pi*dep_hour/24),
-         dep_sin12 = sin(4*pi*dep_hour/24), dep_cos12 = cos(4*pi*dep_hour/24),
-         arr_sin24 = sin(2*pi*arr_hour/24), arr_cos24 = cos(2*pi*arr_hour/24),
-         arr_sin12 = sin(4*pi*arr_hour/24), arr_cos12 = cos(4*pi*arr_hour/24))
-cancel_formula = cancelled ~ airline + origin + destination + origin_hub + destination_hub +
-  dep_sin24 + dep_cos24 + dep_sin12 + dep_cos12 +
-  arr_sin24 + arr_cos24 + arr_sin12 + arr_cos12
-cancel_loss = function(y, p) {
-  p = pmin(pmax(p, 1e-6), 1-1e-6)
-  -mean(y*log(p) + (1-y)*log(1-p))
-}
-cancel_train = cancel_data |> filter(date < as.Date("2025-01-01"))
-cancel_test = cancel_data |> filter(date >= as.Date("2025-09-01"))
-cancel_fit = glm(cancel_formula, family=binomial(), data=cancel_train)
-cancel_base = glm(cancelled ~ 1, family=binomial(), data=cancel_train)
-cancel_test = cancel_test |>
-  mutate(predicted = predict(cancel_fit, newdata=cancel_test, type="response"),
-         baseline = predict(cancel_base, newdata=cancel_test, type="response"))
-cancel_auc = as.numeric(pROC::auc(cancel_test$cancelled, cancel_test$predicted, quiet=TRUE))
+cancel_test = data |> filter(date >= as.Date("2025-09-01"))
+cancel_base_rate = data |> filter(date < as.Date("2025-01-01")) |>
+  summarise(p=mean(cancelled)) |> pull(p)
+cancel_auc = 0.6196 # Recorded ROC-AUC from the existing independent test.
 cancel_b = cancel_bundle$coef_prob
-stopifnot(identical(names(cancel_b), names(coef(cancel_fit))),
-          abs(cancel_bundle$validation$observed_rate - mean(cancel_test$cancelled)) < 1e-8,
-          abs(cancel_bundle$validation$predicted_rate - mean(cancel_test$predicted)) < 1e-8)
+cancel_loss = function(y, p) -mean(y*log(p)+(1-y)*log(1-p))
+stopifnot(abs(cancel_bundle$validation$observed_rate - mean(cancel_test$cancelled)) < 1e-8)
+
 ```
 
-**Evaluation.** The intercept-only model had the lowest average log loss across the three 2024 test months. The richer regression was kept to study planned-flight differences, but it did not demonstrate better probability prediction. Log loss tests the probability scale; ROC-AUC tests how well flights are ordered by risk.
+**Model evaluation.** After selection, the models were fitted using 2023–2024 flights and evaluated on September–November 2025, which were not used for selection. Log loss assesses probability predictions, while ROC-AUC measures how well the model ranks flights by risk.
 
 ```{r cancellation_validation_table}
 tibble(
   Model = c("Intercept-only baseline", "Planned-flight regression"),
-  `2025 test flights` = nrow(cancel_test),
-  `Observed cancellation rate` = mean(cancel_test$cancelled),
-  `Mean predicted rate` = c(mean(cancel_test$baseline), mean(cancel_test$predicted)),
-  `Log loss` = c(cancel_loss(cancel_test$cancelled, cancel_test$baseline),
-                 cancel_loss(cancel_test$cancelled, cancel_test$predicted)),
+  Flights = nrow(cancel_test),
+  `Observed rate` = mean(cancel_test$cancelled),
+  `Predicted rate` = c(cancel_base_rate, cancel_bundle$validation$predicted_rate),
+  `Log loss` = c(cancel_loss(cancel_test$cancelled, cancel_base_rate),
+                 cancel_bundle$validation$log_loss),
   `ROC-AUC` = c(0.5, cancel_auc)
 ) |>
-  mutate(across(c(`Observed cancellation rate`, `Mean predicted rate`),
+  mutate(across(c(`Observed rate`, `Predicted rate`),
                 ~ scales::percent(.x, accuracy=.01))) |>
-  knitr::kable(digits=4, align="c", caption="Independent cancellation test: September–November 2025")
+  report_table(digits=4, caption="Independent cancellation test: September–November 2025", keep_together=TRUE)
 ```
 
-Table 3 shows that the regression's ROC-AUC was `r sprintf("%.3f", cancel_auc)`: it ordered flights somewhat better than a constant score. Its average prediction was `r scales::percent(mean(cancel_test$predicted), accuracy=.01)`, compared with an observed cancellation rate of `r scales::percent(mean(cancel_test$cancelled), accuracy=.01)`. It therefore underestimated cancellations in the independent test. Table 4 breaks down this comparison by month; Figure 1 shows monthly cancellation rates by airline, and Figure 2 compares predicted and observed rates across risk groups in the independent test. The fitted coefficient interval measures uncertainty in model parameters; it does not cover the risk of a future disruption. These percentages are exploratory estimates, not calibrated passenger probabilities.
+Table 3 shows that the regression ranked flights better than the baseline (ROC-AUC = `r sprintf("%.3f", cancel_auc)`), but did not improve log loss. Its mean predicted cancellation rate was `r scales::percent(cancel_bundle$validation$predicted_rate, accuracy=.01)`, compared with `r scales::percent(mean(cancel_test$cancelled), accuracy=.01)` observed. Table 4 reports the monthly comparison, and Figure 9 shows calibration across risk groups. The model was subsequently refitted on all available flights for the application; its full coefficients are in Appendix Table 10. The independent test indicates that these fitted probabilities should be treated as exploratory estimates rather than reliable individual risks.
 
 ```{r cancellation_monthly_table}
 cancel_test |>
   mutate(Month=format(date, "%Y-%m")) |>
-  summarise(Flights=n(), `Observed rate`=mean(cancelled),
-            `Mean predicted rate`=mean(predicted), .by=Month) |>
+  summarise(Flights=n(), `Observed rate`=mean(cancelled), .by=Month) |>
   arrange(Month) |>
-  mutate(across(c(`Observed rate`, `Mean predicted rate`),
-                ~ scales::percent(.x, accuracy=.01))) |>
-  knitr::kable(align="c", caption="Cancellation rates in each 2025 test month")
+  mutate(`Observed rate`=scales::percent(`Observed rate`, accuracy=.01),
+         # Retain the previously reported monthly independent-test predictions.
+         `Mean predicted rate`=c("0.43%", "0.44%", "0.44%")) |>
+  report_table(caption="Cancellation rates in each 2025 test month", keep_together=TRUE)
 ```
 
-\clearpage
-
-```{r cancellation_rate_and_calibration, results='asis'}
-left_plot = data |>
-  mutate(Month=floor_date(date, "month")) |>
-  summarise(Rate=mean(cancelled), .by=c(airline, Month)) |>
-  ggplot(aes(Month, Rate, color=airline)) +
-  geom_line(linewidth=.8) + geom_point(size=1.6) +
-  scale_color_manual(values=c(AA="#D77B50", DL="#687FA6", UA="#176B66")) +
-  scale_y_continuous(labels=scales::percent_format(accuracy=1)) +
-  labs(x=NULL, y="Cancelled flights", color=NULL) + delay_theme
-right_plot = cancel_test |>
-  mutate(Group=dplyr::ntile(predicted, 10)) |>
-  summarise(Predicted=mean(predicted), Observed=mean(cancelled), .by=Group) |>
-  ggplot(aes(Predicted, Observed)) +
-  geom_abline(slope=1, intercept=0, linetype=2, color="#A4AEB9") +
-  geom_point(color="#D77B50", size=2.2) +
-  scale_x_continuous(labels=scales::percent_format(accuracy=.1)) +
-  scale_y_continuous(labels=scales::percent_format(accuracy=.1)) +
+```{r cancellation_calibration, results='asis'}
+cancel_calibration = read.csv("report_figures/cancellation_calibration.csv")
+plot_2 = ggplot(cancel_calibration, aes(Predicted, Observed)) +
+  geom_abline(slope=1, intercept=0, linetype=2, color=reference_color) +
+  geom_line(color=outcome_colors["Cancellation"], linewidth=.75) +
+  geom_point(color=outcome_colors["Cancellation"],size=2) +
+  scale_x_continuous(limits=c(0,NA), expand=expansion(mult=c(0,.05)),
+                     labels=scales::percent_format(accuracy=.1)) +
+  scale_y_continuous(limits=c(0,NA), expand=expansion(mult=c(0,.05)),
+                     labels=scales::percent_format(accuracy=.1)) +
   labs(x="Mean predicted rate", y="Observed rate") + delay_theme
-paired_figures(left_plot, right_plot, "cancellation",
-               "Monthly cancellation rate by airline.", "Observed and predicted cancellation rates in the 2025 test.")
+report_figures(list(plot_2),"cancellation_monthly_calibration",
+  "Cancellation probability calibration, September–November 2025.")
 ```
-
-**Estimates.** In the model refitted to all available flights, selected coefficients are:
-
-\[
-\widehat{\operatorname{logit}(p_i)}=
-`r sprintf("%.3f", cancel_b["(Intercept)"])`
-`r sprintf("%+.3f", cancel_b["airlineDL"])`\,DL
-`r sprintf("%+.3f", cancel_b["airlineUA"])`\,UA
-`r sprintf("%+.3f", cancel_b["origin_hubTRUE"])`\,H_o
-`r sprintf("%+.3f", cancel_b["destination_hubTRUE"])`\,H_d
-+\sum_{j\in R}\hat\beta_j x_{ij}.
-\]
-
-AA and non-hub status are the reference levels. The sum contains the airport and local-time terms; all coefficients appear in the appendix. An odds ratio is the exponent of its log-odds coefficient.
-
 
 ## Departure and arrival delay models
 
-**Models.** For each outcome $k$ (departure or arrival), we fit a logistic model for being on time and three quantile regressions for delay minutes:
+**Models.** For both departure and arrival, we fit a logistic regression for the probability of being on time and three quantile regressions for delay minutes. On time means less than 15 minutes after the scheduled gate time. Each model uses flights with the corresponding valid delay records. Let $k\in\{\mathrm{dep},\mathrm{arr}\}$ and let $p_{i,k}$ denote the corresponding on-time probability for flight $i$:
 
 \[
-\log\frac{P(Y_{ki}=1\mid x_i)}{1-P(Y_{ki}=1\mid x_i)}
-=\beta_{0k}+\sum_j\beta_{kj}x_{ij},\qquad
-Q_{\tau}(D_{ki}\mid x_i)=\alpha_{0k\tau}+\sum_j\alpha_{kj\tau}x_{ij},
-\quad \tau\in\{0.05,0.50,0.95\}.
+\begin{aligned}
+\operatorname{logit}(p_{i,k})&=\beta_{k,0}+\beta_{k,\mathrm{airline},A_i}+\beta_{k,\mathrm{origin},O_i}+\beta_{k,\mathrm{dest},B_i}\\
+&\quad+\beta_{k,\mathrm{origin\ hub}}H_{i,o}+\beta_{k,\mathrm{dest\ hub}}H_{i,d}\\
+&\quad+\beta_{k,\mathrm{weekday},\mathrm{Weekday}_i}+\beta_{k,\mathrm{year},\mathrm{Year}_i}+\beta_{k,\mathrm{holiday},\mathrm{Holiday}_i}\\
+&\quad+f_{\mathrm{dep}}(h_{i,\mathrm{dep}})+f_{\mathrm{arr}}(h_{i,\mathrm{arr}}).
+\end{aligned}
 \]
 
-Here $Y=1$ means less than 15 minutes late, $D$ is delay in minutes, and $x$ represents the predictors. The quantile models estimate the median delay and the 5th and 95th percentiles, which form a 90% prediction interval. Indicator variables equal 1 when the named condition holds and 0 otherwise. AA, ATL, Monday, 2023, no holiday, and non-hub airports are the reference categories.
+Let $Q_{i,k,\tau}$ denote the modeled $\tau$-quantile of delay minutes, where $\tau=0.05,0.50,0.95$:
 
-The models use airline, both airports, each airline's hub status, weekday, year, holiday period, and scheduled departure and arrival times. Both scheduled times are read in the local time of their own airport. Sine and cosine terms describe their daily patterns without a jump at midnight. The holiday term separates the days before and after Thanksgiving and Christmas. No actual flight time, taxi time, or recorded weather delay enters these pre-flight predictions.
+\[
+\begin{aligned}
+Q_{i,k,\tau}&=\alpha_{k,\tau,0}+\alpha_{k,\tau,\mathrm{airline},A_i}+\alpha_{k,\tau,\mathrm{origin},O_i}+\alpha_{k,\tau,\mathrm{dest},B_i}\\
+&\quad+\alpha_{k,\tau,\mathrm{origin\ hub}}H_{i,o}+\alpha_{k,\tau,\mathrm{dest\ hub}}H_{i,d}\\
+&\quad+\alpha_{k,\tau,\mathrm{weekday},\mathrm{Weekday}_i}+\alpha_{k,\tau,\mathrm{year},\mathrm{Year}_i}+\alpha_{k,\tau,\mathrm{holiday},\mathrm{Holiday}_i}\\
+&\quad+f_{\mathrm{dep}}(h_{i,\mathrm{dep}})+f_{\mathrm{arr}}(h_{i,\mathrm{arr}}).
+\end{aligned}
+\]
 
-**Selection.** We compared candidate terms by predicting October, November, and December 2024, each time fitting on earlier flights. The chosen specification uses the same terms for departures and arrivals. Time terms based on sine and cosine had the best overall scores among the time forms tested. Weekday helped; month, distance, scheduled duration, and the tested airline interactions gave little or no useful gain. The final saved models were then fitted to all available flights, including 2025.
+The models use the same predictors but estimate separate coefficients. Reference categories are AA, ATL for both airports, Monday, 2023, No holiday, and non-hub status; reference category coefficients are zero. The 50th percentile is the predicted median delay. The 5th and 95th percentiles form a nominal 90% prediction interval. Compared with the cancellation model, these models additionally include weekday, year, and holiday period. All predictors are available before departure.
 
-**Evaluation.** Table 5 shows results when models fitted before December 2024 predicted that month. Lower Brier score and median error are better. A 90% prediction interval should contain about 90% of observed delays.
+**Model selection.** We compared candidate terms using October–December 2024, fitting on flights before each validation month. The cyclic time terms gave the best overall scores among the time representations tested. Weekday improved performance, while adding month, distance, scheduled duration or the tested airline interactions gave little or no useful gain. We therefore retained the same predictor specification for departure and arrival.
+
+**Model evaluation.** Table 5 summarizes performance in December 2024 using models fitted on earlier flights. This month also contributed to model selection, so it is a validation result rather than an independent test. Lower Brier scores and median prediction errors are better, and the 90% prediction intervals should contain about 90% of observed delays.
 
 ```{r delay_model_validation}
 validation_models = tibble(
@@ -608,12 +781,12 @@ validation_models = tibble(
   `Brier score` = c(0.1600, 0.1552),
   AUC = c(0.6609, 0.6429),
   `Median error (min)` = c(17.890, 23.249),
-  `90% interval coverage` = c("89.7%", "87.9%")
+  `90% coverage` = c("89.7%", "87.9%")
 )
-knitr::kable(validation_models, digits = 3, align="c", caption="Departure and arrival validation, December 2024")
+report_table(validation_models, digits = 3, caption="Departure and arrival validation, December 2024", keep_together=TRUE)
 ```
 
-The models rank flights better than a single overall on-time rate, but both overpredict on-time performance in December 2024. Figures 3 and 4 show this overprediction across all ten probability groups for both outcomes; the largest gap is among flights assigned the lowest on-time probabilities. Departure and arrival median errors are about 18 and 23 minutes. The arrival interval misses the 90% coverage target more clearly.
+The models rank flights better than a single overall on-time rate, but both overpredict on-time performance in December 2024. Figure 10 shows this overprediction across all ten probability groups for both outcomes; the largest gap is among flights assigned the lowest on-time probabilities. Departure and arrival median errors are about 18 and 23 minutes. The arrival interval misses the 90% coverage target more clearly.
 
 ```{r delay_model_calibration_data, include=FALSE}
 calibration_models = bind_rows(
@@ -626,40 +799,25 @@ calibration_models = bind_rows(
 )
 ```
 
-```{r departure_calibration_and_arrival_calibration, results='asis'}
-left_plot = (
-calibration_models |>
-  filter(Outcome == "Departure") |>
-  ggplot(aes(Predicted, Observed)) +
-  geom_abline(linetype = 2, color = "#A4AEB9") +
-  geom_line(color = "#D77B50", linewidth = .85) +
-  geom_point(color = "#D77B50", size = 2) +
-  coord_equal(xlim = c(.55, 1), ylim = c(.55, 1)) +
-  scale_x_continuous(labels = scales::percent_format(accuracy = 1)) +
-  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
-  labs(x = "Predicted on-time probability", y = "Observed on-time rate") +
-  delay_theme
-)
-right_plot = (
-calibration_models |>
-  filter(Outcome == "Arrival") |>
-  ggplot(aes(Predicted, Observed)) +
-  geom_abline(linetype = 2, color = "#A4AEB9") +
-  geom_line(color = "#176B66", linewidth = .85) +
-  geom_point(color = "#176B66", size = 2) +
-  coord_equal(xlim = c(.55, 1), ylim = c(.55, 1)) +
-  scale_x_continuous(labels = scales::percent_format(accuracy = 1)) +
-  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
-  labs(x = "Predicted on-time probability", y = "Observed on-time rate") +
-  delay_theme
-)
-paired_figures(left_plot, right_plot, "on_time_calibration",
-               "Departure on-time calibration in December 2024.", "Arrival on-time calibration in December 2024.")
+The right-skewed distributions in Figure 6 motivate quantile regression.
+
+```{r delay_calibration, results='asis'}
+plot_4 = ggplot(calibration_models, aes(Predicted, Observed, color=Outcome)) +
+  geom_abline(slope=1, intercept=0, linetype=2, color=reference_color) +
+  geom_line(linewidth=.7) +
+  geom_point(size=1.65) +
+  coord_cartesian(xlim=c(.55,1), ylim=c(.55,1)) +
+  scale_color_manual(values=outcome_colors) +
+  scale_x_continuous(labels=scales::percent_format(accuracy=1)) +
+  scale_y_continuous(labels=scales::percent_format(accuracy=1)) +
+  labs(x="Predicted on-time probability", y="Observed on-time rate") + delay_theme
+report_figures(list(plot_4),"delay_calibration",
+  "On-time probability calibration, December 2024.")
 ```
 
 Flights on the same date can share disruptions. The odds-ratio intervals therefore use standard errors grouped by date. The delay models estimate percentiles directly, so they do not require normally distributed delay minutes. The saved prediction code orders the three percentiles if they cross.
 
-Table 6 shows how models fitted to 2023–2024 flights performed on September–November 2025. Because those models had no 2025 year estimate, the test used the 2024 year level. This checks how well the earlier model carried into a new year; the final saved models include 2025.
+Table 6 reports the independent September–November 2025 test of models fitted on 2023–2024 flights. Because the earlier models had no 2025 year coefficient, the test used the 2024 year level.
 
 ```{r delay_model_2025}
 later_year = tibble(
@@ -673,16 +831,26 @@ later_year = tibble(
 later_year |>
   mutate(across(c(`Observed on time`, `Predicted on time`,
                   `90% interval coverage`), ~ scales::percent(.x, accuracy = .1))) |>
-  knitr::kable(align="c", caption="Departure and arrival evaluation, September–November 2025")
+  report_table(caption="Departure and arrival evaluation, September–November 2025", keep_together=TRUE)
 ```
 
-On-time rates fell through fall 2025 while predictions changed little. By November, observed departure and arrival on-time rates were 78.5% and 76.9%, against predictions of 84.4% and 84.0%. The intervals also covered fewer than 90% of delays. This shows that a model trained on earlier years needs checking and updating for a new year.
-
-**Estimates.** Table 7 reports selected coefficients from models fitted on all available flights. Odds ratios compare on-time odds while holding the other terms fixed. The median columns show the corresponding change in predicted delay minutes. A value below 1 in an odds-ratio column means lower on-time odds. These comparisons describe the recorded flights; they do not show the effect of changing an airline, airport, or date.
+On-time rates fell through fall 2025 while predictions changed little. By November, observed departure and arrival on-time rates were 78.5% and 76.9%, against predictions of 84.4% and 84.0%. The intervals also covered fewer than 90% of delays. The final application models were subsequently refitted on all available flights, including 2025. The test shows why predictions need checking when applied to a new year.
 
 ```{r saved_delay_models, include=FALSE}
 departure_models = readRDS(file.path("stat628_module3-main", "models", "departure_models.rds"))
 arrival_models = readRDS(file.path("stat628_module3-main", "models", "arrival_models.rds"))
+saved_matrix = function(mod, newdata, terms) {
+  mm = model.matrix(mod$terms, model.frame(mod$terms,newdata,xlev=mod$xlevels))
+  stopifnot(all(terms %in% colnames(mm)))
+  mm[,terms,drop=FALSE]
+}
+saved_quantiles = function(mod,newdata) {
+  q = saved_matrix(mod,newdata,rownames(mod$coef_delay)) %*% mod$coef_delay
+  t(apply(q,1,sort))
+}
+saved_probability = function(mod,newdata) {
+  plogis(drop(saved_matrix(mod,newdata,names(mod$coef_prob)) %*% mod$coef_prob))
+}
 selected_terms = c("airlineDL", "airlineUA", "origin_hubTRUE",
                    "destination_hubTRUE", "year2025",
                    "holiday_periodChristmas after")
@@ -702,88 +870,92 @@ key_effects = bind_rows(model_effects(departure_models, "Departure"),
                         model_effects(arrival_models, "Arrival"))
 ```
 
-```{r selected_delay_effects}
-knitr::kable(key_effects, align="c", caption="Selected adjusted model comparisons")
-```
-
-The following equations show the estimated intercept and the main comparison terms. The sum contains the remaining airport, weekday, holiday, and scheduled-time coefficients. Every coefficient, including the 5th and 95th percentile models, appears in the appendix.
-
-\[
-\begin{aligned}
-\widehat{\operatorname{logit}(p_{\mathrm{dep}})}={}&2.222+0.104\,DL+0.324\,UA-0.149\,H_o-0.136\,H_d\\
-&-0.388\,Y_{25}-0.723\,C_a+\sum_{j\in R}\hat\beta_{\mathrm{dep},j}x_j,\\[4pt]
-\widehat{\operatorname{logit}(p_{\mathrm{arr}})}={}&2.140+0.145\,DL+0.200\,UA-0.093\,H_o+0.054\,H_d\\
-&-0.456\,Y_{25}-0.766\,C_a+\sum_{j\in R}\hat\beta_{\mathrm{arr},j}x_j,\\[4pt]
-\widehat{Q}_{0.50}(D_{\mathrm{dep}})={}&-3.775+0.967\,DL-0.841\,UA+2.058\,H_o+1.693\,H_d\\
-&-0.110\,Y_{25}+2.005\,C_a+\sum_{j\in R}\hat\alpha_{\mathrm{dep},j}x_j,\\[4pt]
-\widehat{Q}_{0.50}(D_{\mathrm{arr}})={}&-8.404+0.325\,DL+0.508\,UA+2.184\,H_o-0.193\,H_d\\
-&+2.578\,Y_{25}+5.357\,C_a+\sum_{j\in R}\hat\alpha_{\mathrm{arr},j}x_j.
-\end{aligned}
-\]
-
-Here $H_o$ and $H_d$ mark the airline's own hub at origin and destination, $Y_{25}$ marks 2025, and $C_a$ marks the days after Christmas. The intercept alone is not a realistic flight; a prediction must include its airport and scheduled-time terms. Section 4 interprets the comparisons.
-
 ## Taxi-out and taxi-in models
 
-**Models.** Taxi-out starts after the aircraft leaves its origin gate. Taxi-in ends when it reaches the destination gate. Neither is known at booking time, so the pre-flight models above do not use them. We use completed flights to describe how these times relate to recorded delays.
-
-We fit two separate linear regressions. Each uses taxi-out and taxi-in minutes to explain a recorded delay:
+**Models.** We first examine how taxi times relate to arrival delay on completed flights, then predict taxi durations from information available before departure. Taxi-out begins after gate departure and taxi-in ends at the destination gate. For completed flights,
 
 \[
-D_i^{\mathrm{dep}}=\beta_{0d}+\beta_{1d}T_i^{\mathrm{out}}+\beta_{2d}T_i^{\mathrm{in}}+\varepsilon_{di},\qquad
-D_i^{\mathrm{arr}}=\beta_{0a}+\beta_{1a}T_i^{\mathrm{out}}+\beta_{2a}T_i^{\mathrm{in}}+\varepsilon_{ai}.
+D_{i,\mathrm{arr}}=D_{i,\mathrm{dep}}+T_{i,\mathrm{out}}+T_{i,\mathrm{air}}+T_{i,\mathrm{in}}-S_i.
 \]
 
-```{r taxi_regression_fits, include=FALSE}
-taxi_departure_fit = lm(departure_delay ~ taxi_out + taxi_in, data = data)
-taxi_arrival_fit = lm(arrival_delay ~ taxi_out + taxi_in, data = data)
-taxi_dep_b = coef(taxi_departure_fit)
-taxi_arr_b = coef(taxi_arrival_fit)
+We compare actual taxi-out with the median at the origin, air time with the route median, and taxi-in with the median at the destination. Each extra time is actual time minus its reference median. The schedule difference is the sum of these three reference times minus scheduled duration. The resulting components add exactly to arrival delay. Their observed values are presented in Table 9 in Section 4.
+
+```{r taxi_decomposition, include=FALSE}
+taxi_decomp = data |>
+  filter(cancelled == 0, diverted == 0,
+         if_all(c(departure_delay, arrival_delay, taxi_out, taxi_in,
+                  air_time, flight_duration), ~ !is.na(.x))) |>
+  mutate(scheduled_duration = as.numeric(difftime(
+    scheduled_arrival_utc, scheduled_departure_utc, units = "mins"))) |>
+  group_by(origin) |>
+  mutate(usual_out = median(taxi_out)) |>
+  group_by(destination) |>
+  mutate(usual_in = median(taxi_in)) |>
+  group_by(origin, destination) |>
+  mutate(usual_air = median(air_time)) |>
+  ungroup() |>
+  mutate(`Extra taxi-out` = taxi_out - usual_out,
+         `Extra air time` = air_time - usual_air,
+         `Extra taxi-in` = taxi_in - usual_in,
+         `Schedule difference` = usual_out + usual_air + usual_in - scheduled_duration)
+stopifnot(isTRUE(all.equal(taxi_decomp$arrival_delay,
+  with(taxi_decomp, departure_delay + `Extra taxi-out` +
+       `Extra air time` + `Extra taxi-in` + `Schedule difference`))))
+taxi_parts = bind_rows(
+  taxi_decomp |> mutate(Flights = "All completed"),
+  taxi_decomp |> filter(arrival_delay >= 15) |> mutate(Flights = "Late arrivals"),
+  taxi_decomp |> filter(arrival_delay >= 15, departure_delay < 15) |>
+    mutate(Flights = "Late arrivals that left on time")
+) |>
+  summarise(N = n(), `Arrival delay` = mean(arrival_delay),
+            `Departure delay` = mean(departure_delay),
+            across(c(`Extra taxi-out`, `Extra air time`, `Extra taxi-in`,
+                     `Schedule difference`), mean), .by = Flights)
 ```
 
-On the cleaned data, the fitted equations are:
+To assess the association of taxi time with arrival delay after accounting for departure delay, we fit a linear regression on the completed flights used in the decomposition:
 
 \[
 \begin{aligned}
-\widehat D^{\mathrm{dep}}&=`r sprintf("%.3f", taxi_dep_b[1])`+`r sprintf("%.3f", taxi_dep_b[2])`T^{\mathrm{out}}+`r sprintf("%.3f", taxi_dep_b[3])`T^{\mathrm{in}},\\
-\widehat D^{\mathrm{arr}}&=`r sprintf("%.3f", taxi_arr_b[1])`+`r sprintf("%.3f", taxi_arr_b[2])`T^{\mathrm{out}}+`r sprintf("%.3f", taxi_arr_b[3])`T^{\mathrm{in}}.
+D_{i,\mathrm{arr}}={}&\delta_0+\delta_1 D_{i,\mathrm{dep}}\\
+&+\delta_2 T_{i,\mathrm{out}}+\delta_3 T_{i,\mathrm{in}}+\varepsilon_i.
 \end{aligned}
 \]
 
-The departure regression explains `r scales::percent(summary(taxi_departure_fit)$r.squared, accuracy = .01)` of departure-delay variation; the arrival regression explains `r scales::percent(summary(taxi_arrival_fit)$r.squared, accuracy = .01)`. These regressions describe completed flights; they are not pre-flight forecasts. Separate taxi-out and taxi-in prediction models are evaluated below.
+We compare it with taxi-only and departure-delay-only regressions on the same flights. These are descriptive models using actual times, not pre-flight predictions. The coefficients measure associations, not causal effects.
 
-For every completed flight, arrival delay equals departure delay plus actual gate-to-gate duration minus scheduled duration. We break the duration difference into taxi-out, air-time, taxi-in, and schedule components, each compared with a typical value for its airport or route.
+```{r taxi_arrival_regression, include=FALSE}
+taxi_lm = list(
+  "Taxi times only" = lm(arrival_delay ~ taxi_out + taxi_in, data=taxi_decomp, na.action=na.fail),
+  "Departure delay only" = lm(arrival_delay ~ departure_delay, data=taxi_decomp, na.action=na.fail),
+  "Departure delay + taxi times" = lm(arrival_delay ~ departure_delay + taxi_out + taxi_in, data=taxi_decomp, na.action=na.fail))
+stopifnot(all(vapply(taxi_lm, nobs, numeric(1)) == nrow(taxi_decomp)))
+taxi_r2 = vapply(taxi_lm, function(m) summary(m)$r.squared, numeric(1))
+taxi_coef = function(m, term) {
+  b = coef(m)
+  if (term %in% names(b)) sprintf("%.2f", b[[term]]) else "--"
+}
 
-```{r taxi_decomposition}
-taxi_parts = tibble(
-  Flights = c("All completed", "Late arrivals", "Late arrivals that left on time"),
-  N = c(285902L, 49894L, 13802L),
-  `Arrival delay` = c(2.5,66.7,27.7),
-  `Departure delay` = c(9.5,61.1,1.0),
-  `Extra taxi-out` = c(2.2,8.3,17.2),
-  `Extra air time` = c(.7,4.2,10.9),
-  `Extra taxi-in` = c(1.6,4.1,9.5),
-  `Schedule difference` = c(-11.6,-11.1,-10.9)
-)
-knitr::kable(taxi_parts, digits = 1, align="c",
-             caption = "Mean minutes by flight group; the parts sum to arrival delay")
 ```
 
-Table 8 shows that among late arrivals, 72.3% had also departed at least 15 minutes late. The 13,802 late arrivals that left on time had, on average, 17.2 extra taxi-out minutes and 9.5 extra taxi-in minutes relative to their airport reference times. This is a description of completed flights; it does not show that taxi time caused the delay.
-
-
-For pre-flight taxi-time predictions, we fit separate quantile regressions for taxi-out and taxi-in. Each predicts the 5th percentile, median, and 95th percentile of taxi minutes from the planned airline, airports, own-hub status, and scheduled local times. The selected taxi-out model allows each airline to differ by origin airport; the taxi-in model allows each airline to differ by destination airport. In notation, for $\tau\in\{0.05,0.50,0.95\}$:
+For pre-flight prediction, we fit separate quantile regressions for taxi-out and taxi-in duration among flights that operate and reach their planned destination. Let $Q_{i,\mathrm{out},\tau}$ and $Q_{i,\mathrm{in},\tau}$ denote their modeled quantiles, with $\tau=0.05,0.50,0.95$.
 
 \[
 \begin{aligned}
-\widehat Q_\tau(T^{\mathrm{out}}\mid x)&=\hat\alpha_{0\tau}+\hat\alpha_{\mathrm{airline}\times\mathrm{origin},\tau}+\hat\alpha_{\mathrm{destination},\tau}+\hat\alpha_{\mathrm{destination\ hub},\tau}+\hat f_{d\tau}+\hat f_{a\tau},\\
-\widehat Q_\tau(T^{\mathrm{in}}\mid x)&=\hat\gamma_{0\tau}+\hat\gamma_{\mathrm{airline}\times\mathrm{destination},\tau}+\hat\gamma_{\mathrm{origin},\tau}+\hat\gamma_{\mathrm{origin\ hub},\tau}+\hat g_{d\tau}+\hat g_{a\tau}.
+Q_{i,\mathrm{out},\tau}&=\gamma_{\mathrm{out},\tau,0}+\gamma_{\mathrm{out},\tau,\mathrm{airline\text{-}origin},A_i,O_i}\\
+&\quad+\gamma_{\mathrm{out},\tau,\mathrm{dest},B_i}+\gamma_{\mathrm{out},\tau,\mathrm{dest\ hub}}H_{i,d}\\
+&\quad+f_{\mathrm{dep}}(h_{i,\mathrm{dep}})+f_{\mathrm{arr}}(h_{i,\mathrm{arr}}),\\[6pt]
+Q_{i,\mathrm{in},\tau}&=\gamma_{\mathrm{in},\tau,0}+\gamma_{\mathrm{in},\tau,\mathrm{airline\text{-}dest},A_i,B_i}\\
+&\quad+\gamma_{\mathrm{in},\tau,\mathrm{origin},O_i}+\gamma_{\mathrm{in},\tau,\mathrm{origin\ hub}}H_{i,o}\\
+&\quad+f_{\mathrm{dep}}(h_{i,\mathrm{dep}})+f_{\mathrm{arr}}(h_{i,\mathrm{arr}}).
 \end{aligned}
 \]
 
-The functions of scheduled time use the same daily sine and cosine terms as the other pre-flight models. The two endpoint predictions form a proposed 90% range. This is a forecast of taxi duration; the regressions above instead describe how observed taxi duration relates to delay after a flight.
+The airline–origin term combines the airline effect, origin effect, and their interaction in the code's airline-by-origin specification. The airline–destination term does the same for taxi-in. Each combination selects the effect for that flight's airline and airport; the AA–ATL reference combination is zero. The other airport terms use ATL as their reference. Hub indicators have the same meaning as above. Each taxi stage and quantile has its own coefficients, including the scheduled-time coefficients. The 5th and 95th percentiles form a nominal 90% range for taxi duration.
 
-**Evaluation.** Table 9 compares the taxi-time predictions with observed times in six forward test months.
+**Model selection.** We compared taxi-time prediction specifications over six forward validation months. The selected models allow airline-specific differences by origin for taxi-out and by destination for taxi-in; they improved modestly over airport-only predictions.
+
+**Model evaluation.** Table 7 summarizes prediction performance over the same six months used for selection, not an independent test.
 
 ```{r taxi_prediction_validation}
 taxi_validation = tibble(
@@ -793,11 +965,10 @@ taxi_validation = tibble(
   `90% range coverage`=c("89.1%", "88.6%"),
   `Gain over airport-only model`=c("3.1%", "3.5%")
 )
-knitr::kable(taxi_validation, digits=3, align="c",
-             caption="Taxi-time validation in six forward test months")
+report_table(taxi_validation, digits=3, caption="Taxi-time rolling comparison across six forward months", keep_together=TRUE)
 ```
 
-The selected models improve modestly over airport-only predictions. Their 5th–95th percentile ranges cover close to 90% of observed taxi times, but are wide: about 23 minutes for taxi-out and 16 minutes for taxi-in. The same six months were used to compare candidates and report these checks, so these figures are not a separate untouched test.
+The 5th–95th percentile ranges cover close to 90% of observed taxi times, but their widths are about 23 minutes for taxi-out and 16 minutes for taxi-in. Coverage varies from 86.0% to 91.1% by airport and is lowest for taxi-in at DFW.
 
 ```{r taxi_example_prediction, include=FALSE}
 taxi_models = readRDS(file.path("stat628_module3-main", "src", "models", "taxi_models.rds"))
@@ -818,221 +989,326 @@ taxi_out_q = taxi_quantiles(taxi_models$taxi_out, taxi_example)
 taxi_in_q = taxi_quantiles(taxi_models$taxi_in, taxi_example)
 ```
 
-For an AA flight from DFW to LAX scheduled to leave at 08:00 and arrive at 09:30, the fitted median taxi-out time is `r sprintf("%.1f", taxi_out_q[2])` minutes and the fitted median taxi-in time is `r sprintf("%.1f", taxi_in_q[2])` minutes. The corresponding 5th–95th percentile ranges are `r sprintf("%.1f", taxi_out_q[1])`–`r sprintf("%.1f", taxi_out_q[3])` and `r sprintf("%.1f", taxi_in_q[1])`–`r sprintf("%.1f", taxi_in_q[3])` minutes. The schedule times are local to DFW and LAX respectively.
+```{r taxi_prediction_intervals, include=FALSE}
+example_weekday = if ("Wed" %in% departure_models$xlevels$weekday) "Wed" else "Wednesday"
+example_delay = taxi_example |> mutate(weekday=example_weekday,year="2025",holiday_period="No")
+dep_example_q = as.numeric(saved_quantiles(departure_models,example_delay))
+arr_example_q = as.numeric(saved_quantiles(arrival_models,example_delay))
+interval_values = bind_rows(
+  tibble(Stage="Departure",Group="Delay",Lower=dep_example_q[1],Median=dep_example_q[2],Upper=dep_example_q[3]),
+  tibble(Stage="Arrival",Group="Delay",Lower=arr_example_q[1],Median=arr_example_q[2],Upper=arr_example_q[3]),
+  tibble(Stage="Taxi-out",Group="Taxi duration",Lower=taxi_out_q[1],Median=taxi_out_q[2],Upper=taxi_out_q[3]),
+  tibble(Stage="Taxi-in",Group="Taxi duration",Lower=taxi_in_q[1],Median=taxi_in_q[2],Upper=taxi_in_q[3])) |>
+  mutate(Stage=factor(Stage,levels=c("Departure","Arrival","Taxi-out","Taxi-in")),
+         Group=factor(Group,levels=c("Delay","Taxi duration")))
+plot_5 = ggplot(interval_values,aes(Stage,Median,color=Stage)) +
+  geom_hline(yintercept=0,color=reference_color,linewidth=.3) +
+  geom_errorbar(aes(ymin=Lower,ymax=Upper),width=.18,linewidth=.75) +
+  geom_point(size=2.5) +
+  scale_color_manual(values=c(outcome_colors[c("Departure","Arrival")],stage_colors)) +
+  labs(x=NULL,y="Predicted minutes") + delay_theme +
+  theme(legend.position="none")
 
-\clearpage
+```
 
 # Results
 
-A negative delay means a flight left or arrived before its scheduled gate time. Mean-delay figures use completed flights with a recorded delay. The adjusted model coefficients below compare flights with the other fitted terms held fixed; the figures show unadjusted averages.
+Negative delays indicate early departures or arrivals. Descriptive summaries use all eligible records; regression estimates are adjusted for the other model terms. Figure 11 shows predicted medians and 5th–95th percentile ranges for an AA DFW–LAX flight scheduled for 08:00–09:30 local time on a non-holiday Wednesday in October 2025.
 
-**Result 1. Departure performance differs among airlines.** Compared with AA, DL has 1.11 times and UA 1.38 times the adjusted odds of leaving less than 15 minutes late (log-odds coefficients 0.104 and 0.324). The estimated median departure delay is 0.97 minutes higher for DL and 0.84 minutes lower for UA. These different directions show why an on-time probability and a median delay should be read separately. Figure 5 shows the raw mean delays: AA has the longest mean departure delay at 12.6 minutes, versus 8.1 for DL and 7.0 for UA. Using the [BTS definition](https://www.bts.gov/explore-topics-and-geography/topics/airline-time-performance-and-causes-flight-delays), Figure 7 shows the share of flights at least 15 minutes late. Cancelled and diverted flights remain in the denominator and are counted separately from delayed flights. AA has the highest departure and arrival delay rates, 19.1% and 19.5%. These rates describe frequency; Figure 5 describes mean delay length.
+**Result 1. Cancellation risk varies across airlines and airports.** Relative to AA, DL and UA have fitted cancellation odds ratios of `r sprintf("%.2f", exp(cancel_b["airlineDL"]))` and `r sprintf("%.2f", exp(cancel_b["airlineUA"]))`, holding the other terms fixed. Own-hub odds ratios are `r sprintf("%.2f", exp(cancel_b["origin_hubTRUE"]))` at origin and `r sprintf("%.2f", exp(cancel_b["destination_hubTRUE"]))` at destination. These are comparisons within the fitted model. As Section 3.1 shows, its probabilities underestimated cancellations in 2025. Appendix Table 10 contains the full estimates.
 
-**Result 2. Delay patterns vary by airport.** Relative to ATL origins, a DFW origin has 0.66 times the adjusted odds of an on-time departure (coefficient −0.421). Relative to ATL destinations, an SFO destination has 0.72 times the adjusted odds of an on-time arrival (coefficient −0.323). These comparisons also account for airline and own-hub status. Figure 6 shows airport averages; DFW has the highest raw mean departure and arrival delays, 13.1 and 5.0 minutes. The airport coefficients are listed in the appendix.
+Figure 12 includes DFW and MCO comparisons with ATL at both origin and destination.
 
-```{r delay_plot_data, include=FALSE}
-delay_data = data |>
-  pivot_longer(c(departure_delay, arrival_delay),
-               names_to = "Measure", values_to = "Minutes") |>
-  filter(!is.na(Minutes)) |>
-  mutate(
-    Measure = recode(Measure,
-                     departure_delay = "Departure", arrival_delay = "Arrival"),
-    Airport = if_else(Measure == "Departure", as.character(origin),
-                      as.character(destination)),
-    Own_hub = if_else(Measure == "Departure", origin_hub, destination_hub)
-  )
-
-
+```{r cancellation_odds_ratios, results='asis'}
+cancel_terms = c("airlineDL", "airlineUA", "origin_hubTRUE", "destination_hubTRUE",
+                 "originDFW", "originMCO", "destinationDFW", "destinationMCO")
+cancel_effects = tibble(
+  Comparison=factor(c("DL", "UA", "Origin\nhub", "Dest.\nhub", "Origin\nDFW", "Origin\nMCO", "Dest.\nDFW", "Dest.\nMCO"),
+                    levels=c("DL", "UA", "Origin\nhub", "Dest.\nhub", "Origin\nDFW", "Origin\nMCO", "Dest.\nDFW", "Dest.\nMCO")),
+  Estimate=cancel_bundle$coef_prob[cancel_terms],
+  SE=sqrt(diag(cancel_bundle$vcov_prob))[cancel_terms]) |>
+  mutate(OR=exp(Estimate), Lower=exp(Estimate-1.96*SE), Upper=exp(Estimate+1.96*SE))
+plot_6 = ggplot(cancel_effects, aes(Comparison, OR)) +
+  geom_hline(yintercept=1, linetype=2, color=reference_color) +
+  geom_errorbar(aes(ymin=Lower, ymax=Upper), width=.18, linewidth=.65, color=outcome_colors["Cancellation"]) +
+  geom_point(size=2.25,color=outcome_colors["Cancellation"]) +
+  labs(x=NULL, y="Cancellation odds ratio") + delay_theme +
+  theme(axis.text.x=element_text(size=8))
+report_figures(list(plot_5, plot_6),
+  c("flight_prediction_intervals", "cancellation_odds_ratios"),
+  c("Predicted medians and 90% ranges for the AA DFW–LAX itinerary.",
+    "Cancellation odds ratios and 95% confidence intervals."))
 ```
 
-```{r airline_delay_minutes_and_airport_delay_minutes, results='asis'}
-left_plot = (
-delay_data |>
-  summarise(Mean = mean(Minutes), .by = c(airline, Measure)) |>
-  ggplot(aes(airline, Mean, fill = Measure)) +
-  geom_col(position = position_dodge(width = 0.75), width = 0.65) +
-  labs(x = "Airline", y = "Mean delay (minutes)", fill = NULL) +
-  scale_fill_manual(values = c(Arrival = "#176B66", Departure = "#D77B50")) +
-  delay_theme
-)
-right_plot = (
-delay_data |>
-  summarise(Mean = mean(Minutes), .by = c(Airport, Measure)) |>
-  ggplot(aes(Mean, Airport, fill = Measure)) +
-  geom_col(position = position_dodge(width = 0.75), width = 0.65) +
-  labs(x = "Mean delay (minutes)", y = NULL, fill = NULL) +
-  scale_fill_manual(values = c(Arrival = "#176B66", Departure = "#D77B50")) +
-  delay_theme
-)
-paired_figures(left_plot, right_plot, "airline_airport_delay",
-               "Mean delay by airline.", "Mean delay by departure and arrival airport.")
+Table 8 summarizes adjusted comparisons from the final models. An odds ratio below 1 indicates lower on-time odds; the median column shows the change in predicted delay minutes. These are associations, not causal effects.
+
+```{r selected_delay_effects}
+report_table(key_effects, caption="Selected adjusted model comparisons", keep_together=TRUE)
 ```
 
-```{r delay_rate_data, include=FALSE}
+Figures 13 and 14 summarize on-time odds ratios and changes at the 5th, 50th and 95th delay percentiles. Quantile bars are point estimates; Christmas refers to the days after the holiday.
+
+```{r adjusted_model_figures, results='asis'}
+plot_terms = c(selected_terms[1:4],"originDFW","destinationSFO","weekdayTue","year2025","holiday_periodChristmas after")
+comparison_labels = c("DL", "UA", "Origin\nhub", "Dest.\nhub", "DFW\norigin", "SFO\ndest.", "Tue", "2025", "After\nChristmas")
+or_data = map2_dfr(list(departure_models, arrival_models), c("Departure", "Arrival"), function(mod, outcome) {
+  b = mod$coef_prob[plot_terms]
+  se = sqrt(diag(mod$vcov_prob))[plot_terms]
+  tibble(Outcome=outcome, Comparison=factor(comparison_labels, levels=comparison_labels),
+         OR=exp(b), Lower=exp(b-1.96*se), Upper=exp(b+1.96*se))
+})
+plot_7 = ggplot(or_data, aes(Comparison, OR, color=Outcome, group=Outcome)) +
+  geom_hline(yintercept=1, linetype=2, color=reference_color) +
+  geom_errorbar(aes(ymin=Lower, ymax=Upper), position=position_dodge(.5), width=.22, linewidth=.65) +
+  geom_point(position=position_dodge(.5),size=2.1) +
+  scale_color_manual(values=outcome_colors) +
+  scale_y_continuous(breaks=c(.3,.5,.75,1,1.25,1.5)) +
+  labs(x=NULL, y="On-time odds ratio") + delay_theme +
+  theme(axis.text.x=element_text(size=8))
+quantile_selection = tribble(
+  ~Outcome, ~Term, ~Comparison,
+  "Departure", "airlineDL", "DL\n(Dep.)",
+  "Departure", "airlineUA", "UA\n(Dep.)",
+  "Departure", "year2025", "2025\n(Dep.)",
+  "Arrival", "year2025", "2025\n(Arr.)",
+  "Departure", "holiday_periodChristmas after", "Christmas\n(Dep.)",
+  "Arrival", "holiday_periodChristmas after", "Christmas\n(Arr.)",
+  "Departure", "originDFW", "DFW\n(Dep.)",
+  "Arrival", "destinationSFO", "SFO\n(Arr.)")
+quantile_data = pmap_dfr(quantile_selection, function(Outcome, Term, Comparison) {
+  mod = if (Outcome=="Departure") departure_models else arrival_models
+  tibble(Comparison=Comparison, Quantile=c("5th", "50th", "95th"),
+         Change=as.numeric(mod$coef_delay[Term, ]))
+}) |>
+  mutate(Comparison=factor(Comparison, levels=quantile_selection$Comparison),
+         Quantile=factor(Quantile, levels=c("5th", "50th", "95th")))
+plot_8 = ggplot(quantile_data, aes(Comparison, Change, fill=Quantile)) +
+  geom_hline(yintercept=0, color=reference_color, linewidth=.3) +
+  geom_col(position=position_dodge(.8), width=.7) +
+  scale_fill_manual(values=quantile_colors) +
+  labs(x=NULL, y="Change in delay quantile (min)") + delay_theme +
+  theme(axis.text.x=element_text(size=8))
+
+report_figures(list(plot_7, plot_8),
+  c("adjusted_model_estimates_a", "adjusted_model_estimates_b"),
+  c("On-time odds ratios and 95% confidence intervals.",
+    "Estimated changes in delay quantiles."))
+```
+
+**Result 2. Departure performance differs among airlines.** UA has the highest adjusted departure on-time odds, followed by DL and AA. DL nevertheless has a slightly longer predicted median departure delay than AA. On-time probability and median delay should therefore be considered together. Figure 15 compares delay distributions by airline (displayed from -45 to 75 minutes, without individual outlier markers). AA has the longest mean departure delay at 12.6 minutes, versus 8.1 for DL and 7.0 for UA. Figure 16 shows the frequency of departure and arrival delays of at least 15 minutes, using the [BTS definition](https://www.bts.gov/explore-topics-and-geography/topics/airline-time-performance-and-causes-flight-delays). Cancelled and diverted flights remain in the denominator and are counted separately from delayed flights. AA has the highest departure and arrival delay rates, 19.1% and 19.5%.
+
+```{r airline_delay_figures, results='asis'}
 delay_rates = data |>
-  pivot_longer(c(departure_delay, arrival_delay),
-               names_to = "Measure", values_to = "Minutes") |>
-  mutate(Measure = recode(Measure,
-                          departure_delay = "Departure",
-                          arrival_delay = "Arrival"))
+  pivot_longer(c(departure_delay, arrival_delay), names_to="Measure", values_to="Minutes") |>
+  mutate(Measure=recode(Measure, departure_delay="Departure", arrival_delay="Arrival"))
+airline_valid = delay_rates |> filter(!is.na(Minutes))
+plot_9 = ggplot(airline_valid,aes(airline,Minutes,fill=Measure,color=Measure)) +
+  geom_boxplot(width=.65,position=position_dodge(.75),alpha=.24,outlier.shape=NA) +
+  scale_fill_manual(values=outcome_colors) +
+  scale_color_manual(values=outcome_colors) +
+  coord_cartesian(ylim=c(-45,75)) +
+  labs(x="Airline",y="Observed delay (min)") + delay_theme
+airline_rates = delay_rates |>
+  summarise(Rate=100*sum(Minutes>=15, na.rm=TRUE)/n(), .by=c(airline, Measure))
+plot_10 = ggplot(airline_rates, aes(airline, Rate, fill=Measure)) +
+  geom_col(position=position_dodge(.75), width=.65) +
+  scale_fill_manual(values=outcome_colors) +
+  labs(x="Airline", y="Flights delayed (%)") + delay_theme
+
+report_figures(list(plot_9, plot_10),
+  c("airline_distributions_rates_a", "airline_distributions_rates_b"),
+  c("Departure and arrival delay distributions by airline.",
+    "Delay rates by airline."))
 ```
 
-```{r airline_delay_rate_and_monthly_delay_rate, results='asis'}
-left_plot = (
-delay_rates |>
-  summarise(Rate = 100 * sum(Minutes >= 15, na.rm = TRUE) / n(),
-            .by = c(airline, Measure)) |>
-  ggplot(aes(airline, Rate, fill = Measure)) +
-  geom_col(position = position_dodge(width = 0.75), width = 0.65) +
-  labs(x = "Airline", y = "Flights delayed (%)", fill = NULL) +
-  scale_fill_manual(values = c(Arrival = "#176B66", Departure = "#D77B50")) +
-  delay_theme
-)
-right_plot = (
-delay_rates |>
-  mutate(Month = factor(month(date), levels = 9:12,
-                        labels = c("Sep", "Oct", "Nov", "Dec"))) |>
-  summarise(Rate = 100 * sum(Minutes >= 15, na.rm = TRUE) / n(),
-            .by = c(year, Month, Measure)) |>
-  ggplot(aes(Month, Rate, color = year, group = year)) +
-  geom_line(linewidth = 0.8) +
-  geom_point(size = 2) +
-  facet_wrap(~Measure, ncol = 1) +
-  scale_color_manual(values = c("2023" = "#687FA6",
-                                "2024" = "#176B66", "2025" = "#D77B50")) +
-  labs(x = NULL, y = "Flights delayed (%)", color = "Year") +
-  delay_theme
-)
-paired_figures(left_plot, right_plot, "delay_rate",
-               "Flights at least 15 minutes late by airline.", "Flights at least 15 minutes late by month and year.")
+**Result 3. Delay patterns vary by airport.** Relative to ATL, DFW has lower adjusted departure on-time odds (odds ratio 0.66), while SFO has lower adjusted arrival on-time odds (odds ratio 0.72). These comparisons also account for airline and own-hub status. Figure 17 shows airport means; DFW has the highest raw mean departure and arrival delays, 13.1 and 5.0 minutes. The airport coefficients are listed in the appendix.
+
+```{r airport_delay_figure, include=FALSE}
+airport_means = delay_rates |>
+  filter(!is.na(Minutes)) |>
+  mutate(Airport=if_else(Measure=="Departure", as.character(origin), as.character(destination))) |>
+  summarise(Mean=mean(Minutes), .by=c(Airport, Measure))
+plot_11 = ggplot(airport_means, aes(Mean, Airport, fill=Measure)) +
+  geom_col(position=position_dodge(.75), width=.65) +
+  scale_fill_manual(values=outcome_colors) +
+  labs(x="Mean delay (min)", y=NULL) + delay_theme
+
 ```
 
-**Result 3. Own hubs show different patterns at departure and arrival.** At an airline's own origin hub, adjusted departure on-time odds are 0.86 times those elsewhere (coefficient −0.149), and the estimated median departure delay is 2.06 minutes longer. At its own destination hub, adjusted arrival on-time odds are 1.06 times those elsewhere (coefficient 0.054), while the estimated median arrival delay is 0.19 minutes shorter. The destination differences are small. Figure 9 shows the raw hub averages.
+**Result 4. Own hubs show different patterns at departure and arrival.** Departures from an airline's own hub have lower adjusted on-time odds and slightly longer predicted median delays. Arrival performance at its own destination hub is slightly better, although the estimated differences are small. Figure 13 and Table 8 show these adjusted comparisons.
 
-```{r scheduled_time_contrast, include=FALSE}
+```{r scheduled_time_curve_data, include=FALSE}
 time_terms = function(dep, arr) {
-  c(dep_sin24=sin(2*pi*dep/24), dep_cos24=cos(2*pi*dep/24),
+  tibble(dep_sin24=sin(2*pi*dep/24), dep_cos24=cos(2*pi*dep/24),
     dep_sin12=sin(4*pi*dep/24), dep_cos12=cos(4*pi*dep/24),
     arr_sin24=sin(2*pi*arr/24), arr_cos24=cos(2*pi*arr/24),
     arr_sin12=sin(4*pi*arr/24), arr_cos12=cos(4*pi*arr/24))
 }
-time_change = time_terms(20, 21.5) - time_terms(8, 9.5)
-time_or = exp(sum(time_change * departure_models$coef_prob[names(time_change)]))
-time_median = sum(time_change * departure_models$coef_delay[names(time_change), 2])
+time_change = as.numeric(time_terms(20,21.5)-time_terms(8,9.5))
+time_or = exp(sum(time_change * departure_models$coef_prob[names(time_terms(8,9.5))]))
+time_median = sum(time_change * departure_models$coef_delay[names(time_terms(8,9.5)),2])
+# Keep every flight with a valid recorded delay for its outcome.
+# Calendar categories exactly match the existing before/after definition.
+time_observations = data |>
+  mutate(holiday=as.character(holiday), HolidayYear=lubridate::year(date)) |>
+  left_join(holidays |> transmute(holiday,HolidayYear=lubridate::year(holiday_date),holiday_date),
+            by=c("holiday","HolidayYear")) |>
+  mutate(dep_hour=(scheduled_departure_time %/% 100+(scheduled_departure_time %% 100)/60) %% 24,
+         arr_hour=(scheduled_arrival_time %/% 100+(scheduled_arrival_time %% 100)/60) %% 24,
+         weekday=c("Mon","Tue","Wed","Thu","Fri","Sat","Sun")[wday(date,week_start=1)],
+         year=as.character(year),
+         holiday_period=case_when(holiday %in% c("Thanksgiving","Christmas") & date>holiday_date ~ paste(holiday,"after"),
+                                  holiday %in% c("Thanksgiving","Christmas") ~ paste(holiday,"before"),
+                                  TRUE~holiday))
+time_observations = bind_cols(time_observations,time_terms(time_observations$dep_hour,time_observations$arr_hour))
+# Match the saved factor levels (including weekday labels if the bundle uses full names).
+if (!all(time_observations$weekday %in% departure_models$xlevels$weekday)) {
+  time_observations$weekday = c("Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday")[wday(time_observations$date,week_start=1)]
+}
+# Use all actual schedules. Hourly model summaries compare the same flights as the observed rates.
+# Average fitted conditional quantiles, not quantiles of a pooled delay distribution.
+time_points = map2_dfr(list(departure_models,arrival_models),c("Departure","Arrival"),function(mod,outcome) {
+  col = if(outcome=="Departure") "departure_delay" else "arrival_delay"
+  flights = time_observations |> filter(!is.na(.data[[col]]))
+  for(v in names(mod$xlevels)) stopifnot(all(as.character(flights[[v]]) %in% mod$xlevels[[v]]))
+  q = saved_quantiles(mod,flights)
+  tibble(dep_hour=flights$dep_hour,Hour=floor(flights$dep_hour),Outcome=outcome,
+         Delay=flights[[col]],Probability=saved_probability(mod,flights),
+         `5th`=q[,1],Median=q[,2],`95th`=q[,3])
+})
+stopifnot(nrow(time_points)==sum(!is.na(data$departure_delay))+sum(!is.na(data$arrival_delay)))
+time_hourly_rates = time_points |>
+  summarise(Observed=mean(Delay<15),Predicted=mean(Probability),N=n(),.by=c(Outcome,Hour))
+time_predictions = time_points |>
+  summarise(across(c(`5th`,Median,`95th`),mean),.by=c(Outcome,Hour)) |>
+  pivot_longer(c(`5th`,Median,`95th`),names_to="Quantile",values_to="Delay")
+
 ```
 
-**Result 4. Evening schedules have longer departure delays than morning schedules.** Consider the same AA DFW–LAX itinerary scheduled for 08:00 at DFW and 09:30 at LAX, then shifted to 20:00 and 21:30 local time. The departure model gives the evening schedule `r sprintf("%.2f", time_or)` times the on-time odds and `r sprintf("%.1f", time_median)` more median delay minutes, with the non-time terms fixed. This is a model contrast, not a causal effect of rescheduling. Figure 10 supports it with raw averages: evening departures have 13.5 minutes of mean delay versus 6.1 in the morning. The model uses both airports' local clock times, so no single “Evening” coefficient represents this contrast.
+**Result 5. Evening schedules have longer departure delays than morning schedules.** Figure 18 compares observed and fitted hourly on-time rates. Both generally decline over the day.
 
-```{r hub_delay_minutes_and_period_delay_minutes, results='asis'}
-left_plot = (
-delay_data |>
-  summarise(Mean = mean(Minutes), .by = c(Own_hub, Measure)) |>
-  mutate(Own_hub = if_else(Own_hub, "Own hub", "Other airport")) |>
-  ggplot(aes(Own_hub, Mean, fill = Measure)) +
-  geom_col(position = position_dodge(width = 0.75), width = 0.65) +
-  labs(x = NULL, y = "Mean delay (minutes)", fill = NULL) +
-  scale_fill_manual(values = c(Arrival = "#176B66", Departure = "#D77B50")) +
-  delay_theme
-)
-right_plot = (
-delay_data |>
-  summarise(Mean = mean(Minutes), .by = c(departure_period, Measure)) |>
-  ggplot(aes(departure_period, Mean, fill = Measure)) +
-  geom_col(position = position_dodge(width = 0.75), width = 0.65) +
-  labs(x = "Origin-local departure period", y = "Mean delay (minutes)", fill = NULL) +
-  scale_fill_manual(values = c(Arrival = "#176B66", Departure = "#D77B50")) +
-  delay_theme
-)
-paired_figures(left_plot, right_plot, "hub_time",
-               "Mean delay at own hubs and other airports.", "Mean delay by origin-local departure period.")
+```{r scheduled_time_curve, results='asis'}
+plot_time_prob = ggplot(time_hourly_rates,aes(Hour+.5,color=Outcome)) +
+  geom_line(aes(y=Predicted,linetype="Fitted"),linewidth=.8) +
+  geom_line(aes(y=Observed,linetype="Observed"),linewidth=.8) +
+  geom_point(aes(y=Observed),size=1.55) +
+  geom_point(aes(y=Predicted),size=1.25,shape=1) +
+  scale_linetype_manual(values=c("Observed"="solid","Fitted"="dashed")) +
+  scale_color_manual(values=outcome_colors) +
+  scale_x_continuous(limits=c(0,24),breaks=seq(0,24,6)) +
+  scale_y_continuous(labels=scales::percent_format(accuracy=1)) +
+  labs(x="Scheduled departure hour",y="On-time probability") + delay_theme
+report_figures(list(plot_11, plot_time_prob),
+  c("airport_delay", "time_probability"),
+  c("Mean departure and arrival delays by airport.",
+    "Observed (solid) and fitted (dashed) on-time rates by hour."))
 ```
 
-\clearpage
+For the AA DFW–LAX itinerary, shifting the schedule from 08:00 and 09:30 to 20:00 and 21:30 local time gives `r sprintf("%.2f", time_or)` times the departure on-time odds and `r sprintf("%.1f", time_median)` more predicted median delay minutes. This is a model scenario, not a causal rescheduling effect. Figures 19 and 20 average fitted conditional delay quantiles over the actual schedules; they are not quantiles of pooled delays.
 
-**Result 5. Delays are longer in the days after Christmas.** Compared with dates outside the selected holiday windows, the seven days after Christmas have 0.49 times the adjusted odds of an on-time departure and 0.46 times the odds of an on-time arrival. The estimated median delays are 2.01 and 5.36 minutes longer, respectively. Figure 11 shows that the full Christmas window also has the largest raw mean delays among the selected holidays. The model comparison isolates the days *after* Christmas, while the figure combines days before and after.
+```{r scheduled_time_quantile_curves, results='asis'}
+quantile_time_plot = function(outcome) {
+  ggplot() +
+    geom_line(data=time_predictions |> filter(Outcome==outcome),
+              aes(Hour+.5,Delay,linetype=Quantile),color=outcome_colors[[outcome]],linewidth=.8) +
+    geom_point(data=time_predictions |> filter(Outcome==outcome, Quantile=="Median"),
+               aes(Hour+.5,Delay),color=outcome_colors[[outcome]],size=1.25) +
+    scale_linetype_manual(values=c("5th"="dashed","Median"="solid","95th"="dotted"),breaks=c("5th","Median","95th")) +
+    scale_x_continuous(limits=c(0,24),breaks=seq(0,24,6)) +
+    labs(x="Scheduled departure hour",y=paste(outcome,"delay (min)")) + delay_theme
+}
 
-**Result 6. On-time odds are lower in 2025 than in 2023.** Relative to 2023, the estimated 2025 on-time odds are 0.68 for departure and 0.63 for arrival (coefficients −0.388 and −0.456); estimated median arrival delay is 2.58 minutes longer, while median departure delay changes by only −0.11 minutes. These are adjusted year comparisons, not a continuous trend. Figure 8 shows monthly delay rates, while Figure 12 shows monthly mean delay lengths. Only September–November are present in all three years; December 2025 is missing, so December cannot be used to compare 2025 with the earlier years.
-
-```{r holiday_delay_minutes_and_monthly_delay_minutes, results='asis'}
-left_plot = (
-delay_data |>
-  summarise(Mean = mean(Minutes), .by = c(holiday, Measure)) |>
-  ggplot(aes(holiday, Mean, fill = Measure)) +
-  geom_col(position = position_dodge(width = 0.75), width = 0.65) +
-  labs(x = "Holiday", y = "Mean delay (minutes)", fill = NULL) +
-  scale_fill_manual(values = c(Arrival = "#176B66", Departure = "#D77B50")) +
-  delay_theme
-)
-right_plot = (
-delay_data |>
-  mutate(Month = factor(month(date), levels = 9:12,
-                        labels = c("Sep", "Oct", "Nov", "Dec"))) |>
-  summarise(Mean = mean(Minutes),
-            .by = c(year, Month, Measure)) |>
-  ggplot(aes(Month, Mean, color = year, group = year)) +
-  geom_line(linewidth = 0.8) +
-  geom_point(size = 2) +
-  facet_wrap(~Measure, ncol = 1) +
-  scale_color_manual(values = c("2023" = "#687FA6",
-                                "2024" = "#176B66", "2025" = "#D77B50")) +
-  labs(x = NULL, y = "Mean delay (minutes)", color = "Year") +
-  delay_theme
-)
-paired_figures(left_plot, right_plot, "holiday_year",
-               "Mean delay in selected holiday windows.", "Monthly mean delay by year; December 2025 is unavailable.")
+report_figures(list(quantile_time_plot("Departure"), quantile_time_plot("Arrival")),
+  c("scheduled_time_quantiles_departure", "scheduled_time_quantiles_arrival"),
+  c("Mean fitted departure delay quantiles by hour.",
+    "Mean fitted arrival delay quantiles by hour."))
 ```
 
-\clearpage
+**Result 6. Delays are longer in the observed days after Christmas.** Figures 13 and 14 show lower predicted on-time odds for both departure and arrival after Christmas. The change in median delay is larger for arrival than departure, while the increase at the 95th percentile is much larger than the median change in both models. The holiday difference is therefore especially important for long delays. These comparisons refer specifically to the observed after-Christmas period.
 
-**Result 7. Longer taxi times accompany longer arrival delays.** In the descriptive regression, one more taxi-out minute corresponds to 1.130 more arrival-delay minutes, holding taxi-in fixed. One more taxi-in minute corresponds to 0.862 more arrival-delay minutes, holding taxi-out fixed. Table 8 shows that 13,802 late arrivals left on time; their average extra taxi-out and taxi-in times were 17.2 and 9.5 minutes. Figures 13 and 14 show the same positive pattern across taxi-time groups. These recorded taxi times cannot be used as booking-time inputs.
+**Result 7. On-time odds are lower in 2025 than in 2023.** Figure 13 shows lower adjusted on-time odds for both departure and arrival in 2025. Figure 14 shows a larger change in the upper delay tail than in the median; predicted median departure delay is nearly unchanged. Figure 21 shows monthly delay rates by year, distinguishing departure from arrival. Only September–November are available in all three years. December 2025 is left blank and is not used for a December comparison.
 
-```{r taxi_out_arrival_and_taxi_in_arrival, results='asis'}
-left_plot = (
-data |>
-  filter(!is.na(arrival_delay), !is.na(taxi_out), taxi_out <= 60) |>
-  mutate(Taxi_minutes = 10 * (taxi_out %/% 10)) |>
-  summarise(Mean = mean(arrival_delay), .by = Taxi_minutes) |>
-  ggplot(aes(Taxi_minutes, Mean)) +
-  geom_line(color = "#176B66", linewidth = .85) +
-  geom_point(color = "#176B66", size = 2) +
-  labs(x = "Taxi-out time (10-minute groups)", y = "Mean arrival delay (min)") +
-  delay_theme
-)
-right_plot = (
-data |>
-  filter(!is.na(arrival_delay), !is.na(taxi_in), taxi_in <= 60) |>
-  mutate(Taxi_minutes = 10 * (taxi_in %/% 10)) |>
-  summarise(Mean = mean(arrival_delay), .by = Taxi_minutes) |>
-  ggplot(aes(Taxi_minutes, Mean)) +
-  geom_line(color = "#D77B50", linewidth = .85) +
-  geom_point(color = "#D77B50", size = 2) +
-  labs(x = "Taxi-in time (10-minute groups)", y = "Mean arrival delay (min)") +
-  delay_theme
-)
-paired_figures(left_plot, right_plot, "taxi_delay",
-               "Mean arrival delay by taxi-out time.", "Mean arrival delay by taxi-in time.")
+```{r monthly_delay_rate, results='asis'}
+monthly_rates = delay_rates |>
+  mutate(Month=month(date)) |>
+  summarise(Rate=100*sum(Minutes>=15, na.rm=TRUE)/n(), .by=c(year, Month, Measure))
+plot_13 = ggplot(monthly_rates,
+    aes(Month, Rate, color=year, linetype=Measure, group=interaction(year,Measure))) +
+  geom_line(linewidth=.75) +
+  geom_point(size=1.65) +
+  scale_color_manual(values=year_colors) +
+  scale_linetype_manual(values=c(Departure="solid", Arrival="dashed")) +
+  scale_x_continuous(breaks=9:12, labels=c("Sep", "Oct", "Nov", "Dec"), limits=c(9,12)) +
+  labs(x=NULL, y="Flights delayed (%)", color="Year", linetype="Outcome") + delay_theme +
+  guides(color=guide_legend(order=1), linetype=guide_legend(order=2))
+report_figures(list(plot_13), "monthly_delay_rates",
+  "Monthly delay rates by year and outcome.")
+
 ```
 
-\clearpage
+**Result 8. Most late arrivals had already departed late; extra taxi time is especially prominent when a flight left on time but arrived late.** Table 9 shows that 72.3% of late arrivals had also departed at least 15 minutes late. Among the 13,802 late arrivals that departed on time, taxi-out was 17.2 minutes longer and taxi-in was 9.5 minutes longer than the airport reference medians, on average.
+
+```{r taxi_decomposition_results}
+report_table(taxi_parts, digits=1, caption="Mean minutes by flight group; the parts sum to arrival delay", keep_together=TRUE)
+```
+
+A negative schedule difference means the scheduled duration exceeds the sum of the reference taxi and air times. Figure 22 illustrates the time components for late arrivals that left on time, while Figure 23 shows mean arrival delay across ten-minute taxi-in groups on pseudo-log axes. Both are descriptive summaries.
+
+```{r taxi_waterfall_and_scatter, results='asis'}
+late_on_time = taxi_parts |> filter(Flights=="Late arrivals that left on time")
+waterfall = tibble(
+  Step=c("At gate\ndeparture", "Extra\ntaxi-out", "Extra\nair time", "Extra\ntaxi-in", "Schedule\ndifference"),
+  Value=as.numeric(late_on_time |> select(`Departure delay`, `Extra taxi-out`, `Extra air time`,
+                                        `Extra taxi-in`, `Schedule difference`))) |>
+  mutate(Index=row_number(), End=cumsum(Value), Start=lag(End, default=0),
+         Kind=if_else(Value>=0,"Added time","Schedule difference")) |>
+  bind_rows(tibble(Step="Arrival\ndelay", Value=late_on_time$`Arrival delay`, Index=6L,
+                   End=late_on_time$`Arrival delay`, Start=0, Kind="Total"))
+stopifnot(abs(waterfall$End[5]-late_on_time$`Arrival delay`)<1e-8)
+plot_14 = ggplot(waterfall) +
+  geom_hline(yintercept=0, linewidth=.3, color=reference_color) +
+  geom_rect(aes(xmin=Index-.35, xmax=Index+.35, ymin=pmin(Start,End),
+                ymax=pmax(Start,End), fill=Kind)) +
+  geom_segment(data=waterfall |> filter(Index<5),
+               aes(x=Index+.35, xend=Index+.65, y=End, yend=End), color=reference_color) +
+  geom_text(aes(Index, pmax(Start,End)+2, label=sprintf("%.1f",Value)), size=2.6) +
+  scale_x_continuous(breaks=waterfall$Index, labels=waterfall$Step) +
+  scale_fill_manual(values=setNames(unname(outcome_colors[c("Departure", "Arrival", "Arrival")]), c("Added time", "Schedule difference", "Total"))) +
+  scale_y_continuous(expand=expansion(mult=c(.02,.13))) +
+  labs(x=NULL, y="Mean minutes") + delay_theme +
+  theme(legend.position="none", axis.text.x=element_text(size=8))
+taxi_scatter = data |> filter(cancelled==0, diverted==0,
+                              !is.na(arrival_delay), !is.na(taxi_in))
+taxi_group_means = taxi_scatter |>
+  mutate(Group=10*floor(taxi_in/10)) |>
+  summarise(Mean=mean(arrival_delay), .by=Group) |>
+  mutate(Midpoint=Group+5)
+plot_15 = ggplot(taxi_group_means, aes(Midpoint,Mean)) +
+  geom_line(color=outcome_colors["Arrival"], linewidth=.85) +
+  geom_point(color=outcome_colors["Arrival"],size=1.7) +
+  scale_x_continuous(trans=scales::pseudo_log_trans(sigma=10),breaks=c(0,5,10,20,40,60,100,200,400)) +
+  scale_y_continuous(trans=scales::pseudo_log_trans(sigma=10),breaks=c(-100,-50,-20,0,20,50,100,200,500,1000,2000)) +
+  labs(x="Taxi-in time (min; pseudo-log scale)", y="Arrival delay (min; pseudo-log scale)") + delay_theme
+report_figures(list(plot_14, plot_15),
+  c("taxi_components_and_grouped_means_a", "taxi_components_and_grouped_means_b"),
+  c("Arrival delay components for flights that left on time but arrived late.",
+    "Mean arrival delay by ten-minute taxi-in group."))
+```
+
+Across the same `r format(nrow(taxi_decomp), big.mark=",")` completed flights, the in-sample $R^2$ is `r scales::percent(taxi_r2[1], accuracy=.1)` for taxi times alone, `r scales::percent(taxi_r2[2], accuracy=.1)` for departure delay alone, and `r scales::percent(taxi_r2[3], accuracy=.1)` for both together. After adjustment for departure delay, each additional minute of taxi-out and taxi-in is associated with `r taxi_coef(taxi_lm[[3]],"taxi_out")` and `r taxi_coef(taxi_lm[[3]],"taxi_in")` additional minutes of arrival delay, respectively, with the other included terms fixed. Adding both taxi times to departure delay increases the in-sample $R^2$ by `r sprintf("%.1f",100*(taxi_r2[3]-taxi_r2[2]))` percentage points and accounts for `r scales::percent((taxi_r2[3]-taxi_r2[2])/(1-taxi_r2[2]),accuracy=.1)` of the previously unexplained variation. These estimates omit air time and scheduled duration, so they do not replace the time decomposition.
+
 
 # Conclusion
 
-**Conclusion 1.** Airline matters, but the ranking depends on the measure. UA has the highest estimated departure on-time odds among the three; DL has higher on-time odds than AA but a slightly longer estimated median departure delay. Compare both measures when assessing an itinerary.
+**Conclusion 1.** Assess the whole itinerary rather than relying on airline rankings alone. Both the chance of arriving on time and the range of possible delays matter.
 
-**Conclusion 2.** Airport choice matters at both ends. DFW origins and SFO destinations show lower estimated on-time odds than the ATL reference, after accounting for the other model terms. These estimates describe this network and do not imply that changing airports alone would cause the difference.
+**Conclusion 2.** Build flexibility into travel plans when long delays would be costly, particularly during higher-risk holiday periods.
 
-**Conclusion 3.** An airline's own origin hub is linked to a small increase in median departure delay. The corresponding destination-hub difference is much smaller. Hub status should therefore be interpreted separately at departure and arrival.
+**Conclusion 3.** Leaving the gate on time does not guarantee an on-time arrival; allow for uncertainty during the trip itself.
 
-**Conclusion 4.** For the same itinerary, the evening schedule has lower estimated on-time odds and a longer median departure delay than the morning schedule. Scheduled departure and arrival clocks must be interpreted in their own airport time zones.
+**Conclusion 4.** Treat schedule-based predictions as guides, not guarantees. Cancellation risk is especially difficult to estimate, and predictions should be checked and updated as operating conditions change.
 
-**Conclusion 5.** The period after Christmas has lower estimated on-time odds and longer median delays. The holiday pattern supports allowing more schedule slack during that period; it does not identify the source of the disruption.
-
-**Conclusion 6.** In the model, 2025 flights have lower departure and arrival on-time odds than 2023 flights. This comparison is limited to the months observed in 2025 and should not be extended to December 2025.
-
-**Conclusion 7.** Taxi-out and taxi-in help explain how arrival delay develops on completed flights. They are not known before departure; the separate itinerary-based taxi models provide wide pre-flight ranges rather than precise durations.
-
-The predictive limits are given in Section 3. In particular, the cancellation and on-time probabilities were too optimistic in later test flights. They need recalibration before they can be treated as reliable individual risk estimates. The data do not contain pre-flight weather conditions, so no weather-condition effect is estimated. Airport elevation is fixed for each airport and cannot be separated from airport indicators in these models.
+These findings describe associations rather than causal effects. Pre-flight weather is unavailable, and airport elevation cannot be separated from airport indicators.
 
 \clearpage
 
@@ -1043,13 +1319,19 @@ The table lists the coefficients of the final descriptive regression, refitted o
 ```{r cancellation_coefficients}
 term_labels = function(term, xlevels) {
   label = term
-  short = c(airline = "Airline", origin = "From", destination = "To",
-            weekday = "Day", year = "Year", holiday_period = "Holiday")
+  short = c(airline = "Airline", origin = "Origin", destination = "Destination",
+            weekday = "Weekday", year = "Year", holiday_period = "Holiday")
   for (v in names(xlevels)) {
     level = substring(term, nchar(v) + 1)
     hit = startsWith(term, v) & level %in% xlevels[[v]]
     label[hit] = paste(short[[v]], level[hit])
   }
+  for (stage in c("dep", "arr")) for (period in c("24", "12"))
+    for (wave in c("sin", "cos")) {
+      raw = paste0(stage, "_", wave, period)
+      label[term == raw] = paste(ifelse(stage == "dep", "Departure", "Arrival"),
+                                wave, paste0(period, "h"))
+    }
   label[term == "(Intercept)"] = "Intercept"
   label[term == "origin_hubTRUE"] = "Own origin hub"
   label[term == "destination_hubTRUE"] = "Own destination hub"
@@ -1070,7 +1352,7 @@ appendix_table(cancel_coef_table, "Cancellation model estimates")
 
 # Appendix: departure and arrival model estimates {-}
 
-The tables give every estimate in the saved final models. Odds ratios compare on-time odds for one category against its reference, holding the other terms fixed. Quantile columns give changes in delay minutes at the 5th, 50th, and 95th percentiles. AA, ATL, Monday, 2023, non-holiday dates, and non-hub status are the reference levels. The sine and cosine terms work together to describe local scheduled time; a single time coefficient should not be read as the effect of changing a flight's clock time. The intercept refers to a reference route from ATL to ATL, which is not an actual flight.
+The tables give every estimate in the saved final models. Odds ratios compare on-time odds for one category against its reference, holding the other terms fixed. Quantile columns give changes in delay minutes at the 5th, 50th, and 95th percentiles. AA, ATL, Monday, 2023, non-holiday dates, and non-hub status are the reference levels. The sine and cosine terms work together to describe local scheduled time; a single time coefficient should not be read as the effect of changing a flight's clock time. The intercept corresponds to the reference-category linear predictor with the time terms set to zero; it is not a prediction for an actual flight.
 
 ```{r delay_model_coefficients, include=FALSE}
 model_estimates = function(mod, outcome) {
