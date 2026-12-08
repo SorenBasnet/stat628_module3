@@ -1568,6 +1568,9 @@ output$best_time_ui <- renderUI({
   selected_hour <- to_hour(parse_hhmm(details$dep_time))
   selected_index <- which.min(abs(pred$hour - selected_hour))
   selected <- pred[selected_index, , drop = FALSE]
+  exact <- predict_saved(arrival_models, flight_row())
+  selected$arr_p_on_time <- exact$p_on_time
+  selected$arr_q50 <- exact$q50
   
   regular <- pred %>% filter(is_regular_hour)
   best <- regular[which.max(regular$arr_p_on_time), , drop = FALSE]
