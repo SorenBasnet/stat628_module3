@@ -74,56 +74,35 @@ if (length(data_file) > 0 && !is.na(data_file)) {
 }
 
 # --------------------------------------------------------------------
-# Load saved models. No XGBoost training or cross-validation occurs here.
+# Load saved models. Looks in the app folder first, then common locations,
+# so the app runs both locally and on shinyapps.io.
 # --------------------------------------------------------------------
+model_dir_candidates <- c(".", "models", "../models", "src", "src/models")
 
-model_dir_candidates <- c("models", "../models", ".")
-model_dir_candidates <- model_dir_candidates[dir.exists(model_dir_candidates)]
-model_files <- lapply(
-  model_dir_candidates,
-  function(path) c(
-    departure = file.path("departure_models.rds"),
-    arrival = file.path("arrival_models.rds")
-  )
-)
-complete_model_set <- vapply(
-  model_files,
-  function(paths) all(file.exists(paths)),
-  logical(1)
-)
-
-if (!any(complete_model_set)) {
-  stop(
-    "Could not find departure_models.rds and arrival_models.rds. Checked: ",
-    paste(unlist(model_files), collapse = ", ")
-  )
+find_model <- function(file) {
+  paths <- file.path(model_dir_candidates, file)
+  paths[file.exists(paths)][1]
 }
 
-selected_model_paths <- model_files[[which(complete_model_set)[1]]]
-dep_model_path <- unname(selected_model_paths[["departure"]])
-arr_model_path <- unname(selected_model_paths[["arrival"]])
-model_dir <- dirname(dep_model_path)
+dep_model_path <- find_model("departure_models.rds")
+arr_model_path <- find_model("arrival_models.rds")
+
+if (is.na(dep_model_path) || is.na(arr_model_path)) {
+  stop("Could not find departure_models.rds and arrival_models.rds. Checked: ",
+       paste(model_dir_candidates, collapse = ", "))
+}
 
 dep_models <- readRDS(dep_model_path)
 arrival_models <- readRDS(arr_model_path)
 
-# --------------------------------------------------------------------
-# Cancellation model: logistic regression saved by cancellation_model.Rmd
-# (coefficients and a date-clustered covariance matrix; no data inside).
-# --------------------------------------------------------------------
-cancel_model_path <- file.path("cancellation_models.rds")
-cancel_models <- if (file.exists(cancel_model_path)) readRDS(cancel_model_path) else NULL
+cancel_model_path <- find_model("cancellation_models.rds")
+cancel_models <- if (!is.na(cancel_model_path)) readRDS(cancel_model_path) else NULL
 
-taxi_model_path_candidates <- c(
-  file.path("taxi_models.rds"),
-  "./taxi_models.rds",
-  "./taxi_models.rds"
-)
-taxi_model_path_candidates <- taxi_model_path_candidates[file.exists(taxi_model_path_candidates)]
-taxi_models <- if (length(taxi_model_path_candidates)) readRDS(taxi_model_path_candidates[1]) else NULL
+taxi_model_path <- find_model("taxi_models.rds")
+taxi_models <- if (!is.na(taxi_model_path)) readRDS(taxi_model_path) else NULL
 
 # Average cancellation rate over all flights in the data, shown for context.
-cancel_average <- if (!is.null(data)) mean(data$cancelled == 1, na.rm = TRUE) else NA_real_
+cancel_average <- if (!is.null(data)) mean(data$cancelled == 1, na.rm = TRUE) else 0.005977
 
 # Precompute taxi tables once at startup.
 if (!is.null(data)) {
@@ -149,8 +128,8 @@ if (!is.null(data)) {
         ),
         right = FALSE
       ),
-      departure_delayed = as.integer(departure_delay > 15),
-      arrival_delayed = as.integer(arrival_delay > 15)
+      departure_delayed = as.integer(departure_delay >= 15),
+      arrival_delayed = as.integer(arrival_delay >= 15)
     )
   
   compute_taxi_bundle <- function(df, scope_label) {
@@ -912,7 +891,7 @@ sweep_24h_predictions <- function(details) {
   if (block_duration == 0) block_duration <- 2.5
   
   selected_int <- as.integer(floor(dep_hour))
-  hours <- sort(unique(c(6:23, selected_int)))
+  hours <- sort(unique(c(5:23, selected_int)))
   
   grid_df <- bind_rows(lapply(hours, function(hour) {
     make_flight_row(
@@ -936,7 +915,7 @@ sweep_24h_predictions <- function(details) {
   tibble(
     hour = hours,
     time_label = sprintf("%02d:00", hours),
-    is_regular_hour = hours %in% 6:23,
+    is_regular_hour = hours %in% 5:23,
     dep_p_on_time = dep$p_on_time,
     dep_q50 = dep$q50,
     arr_p_on_time = arr$p_on_time,
@@ -994,7 +973,7 @@ time_of_day_plotly <- function(pred, selected_hour) {
     ) |>
     layout(
       xaxis = list(
-        title = "Departure time (regular operating hours, 06:00–23:00)",
+        title = "Departure time (regular operating hours, 05:00–23:00)",
         tickmode = "array",
         tickvals = unname(pred$hour),
         ticktext = unname(pred$time_label),
@@ -1080,7 +1059,7 @@ cancel_plotly <- function(pred, average) {
       shapes = shapes,
       annotations = notes,
       xaxis = list(
-        title = "Chance of cancellation (%). Soil bar: 95% confidence interval; dashed line: average of all flights",
+        title = "Chance of cancellation (%). Solid bar: 95% confidence interval; dashed line: average of all flights",
         range = c(0, x_max), ticksuffix = "%", zeroline = FALSE, showgrid = FALSE
       ),
       yaxis = list(visible = FALSE, range = c(0.5, 1.7), fixedrange = TRUE),
@@ -1333,8 +1312,7 @@ ui <- page_sidebar(
       ),
       nav_panel(
         "Taxi time",
-        card(card_body(uiOutput("taxi_prediction_ui"))),
-        uiOutput("taxi_history_card")
+        card(card_body(uiOutput("taxi_prediction_ui")))
       ),
       nav_panel(
         "Best time to fly",
@@ -1349,7 +1327,7 @@ ui <- page_sidebar(
       card_body(
         h4("Enter your flight information and analyze your travel plan.", style = "color: #214E34;"),
         p(
-          "View on-time departure and arrival probabilities, expected delay or early arrival windows, cancellation likelihood, and average taxi times.",
+          "View cancellation likelihood, on-time departure and arrival probabilities, expected delay or early arrival windows, and average taxi times.",
           class = "small-muted"
         )
       )
@@ -1372,10 +1350,10 @@ ui <- page_sidebar(
         ),
         layout_columns(
           col_widths = c(3, 3, 3, 3),
-          div(class = "preview-tile", icon("clock", class = "tile-icon"), h6("On-Time Odds"), p("Departure & arrival probabilities with 90% delay ranges.", class = "small-muted")),
           div(class = "preview-tile", icon("ban", class = "tile-icon"), h6("Cancellation Risk"), p("Flight-specific risk benchmarked against the historical average.", class = "small-muted")),
+          div(class = "preview-tile", icon("clock", class = "tile-icon"), h6("On-Time Odds"), p("Departure & arrival probabilities with 90% delay ranges.", class = "small-muted")),
           div(class = "preview-tile", icon("road", class = "tile-icon"), h6("Ground Taxi"), p("Expected taxi-out and taxi-in times at both airports.", class = "small-muted")),
-          div(class = "preview-tile", icon("sun", class = "tile-icon"), h6("Best Hour to Fly"), p("Full 24-hour comparison to spot lower-delay departure windows.", class = "small-muted"))
+          div(class = "preview-tile", icon("sun", class = "tile-icon"), h6("Best Hour to Fly"), p("Hour-by-hour comparison to spot lower-delay departure windows.", class = "small-muted"))
         )
       )
     )
@@ -1595,7 +1573,7 @@ output$best_time_ui <- renderUI({
   best <- regular[which.max(regular$arr_p_on_time), , drop = FALSE]
   gain_pp <- 100 * (best$arr_p_on_time - selected$arr_p_on_time)
   
-  daytime_pool <- regular %>% filter(hour >= 6, hour <= 16)
+  daytime_pool <- regular %>% filter(hour >= 5, hour <= 16)
   best_day <- if (nrow(daytime_pool)) daytime_pool[which.max(daytime_pool$arr_p_on_time), , drop = FALSE] else best
   worst <- regular[which.min(regular$arr_p_on_time), , drop = FALSE]
   swing <- max(regular$arr_p_on_time) - min(regular$arr_p_on_time)
@@ -1622,7 +1600,7 @@ output$best_time_ui <- renderUI({
       )
     ),
     hr(),
-    h5("On-time arrival chance by departure hour (06:00–23:00)"),
+    h5("On-time arrival chance by departure hour (05:00–23:00)"),
     plotlyOutput("time_of_day_plot", height = "320px"),
     hr(),
     layout_columns(
@@ -1640,12 +1618,12 @@ output$best_time_ui <- renderUI({
         "How to interpret these estimates",
         icon = icon("circle-question"),
         tags$ul(
-          tags$li(tags$strong("Hourly comparison (06:00–23:00): "),
-                  "shows how on-time arrival odds change across regular departure hours on the selected date while keeping the same scheduled flight duration. Early-morning overnight hours (00:00–05:00) are excluded because very few flights operate then."),
+          tags$li(tags$strong("Hourly comparison (05:00–23:00): "),
+                  "shows how on-time arrival odds change across regular departure hours on the selected date while keeping the same scheduled flight duration. Early-morning overnight hours (00:00–04:00) are excluded because very few flights operate then."),
           tags$li(tags$strong("Optimal departure window: "),
-                  "highlights the hour between 06:00 and 23:00 with the highest historical on-time arrival probability."),
+                  "highlights the hour between 05:00 and 23:00 with the highest historical on-time arrival probability."),
           tags$li(tags$strong("Daily swing: "),
-                  "the percentage-point difference between the best and worst departure hours in the 06:00–23:00 window."),
+                  "the percentage-point difference between the best and worst departure hours in the 05:00–23:00 window."),
           tags$li(tags$strong("Historical basis: "),
                   "based on historical flight patterns from September to December, 2023–2025, not live airline schedules or seat availability.")
         )
@@ -1933,7 +1911,7 @@ output$best_time_ui <- renderUI({
       taxi_bundle()$out_sum, "taxi_out_group", "departure_delay_rate",
       taxi_bin_for(tp$out$q50),
       "Departure Delay Rate by Taxi-Out Time",
-      "Taxi-Out Duration (min)", "Delayed >15 min (%)", "#3F7CAC"
+      "Taxi-Out Duration (min)", "Delayed 15+ min (%)", "#3F7CAC"
     )
   })
   
@@ -1943,7 +1921,7 @@ output$best_time_ui <- renderUI({
       taxi_bundle()$in_sum, "taxi_in_group", "arrival_delay_rate",
       taxi_bin_for(tp$in_pred$q50),
       "Arrival Delay Rate by Taxi-In Time",
-      "Taxi-In Duration (min)", "Delayed >15 min (%)", "#A9714B"
+      "Taxi-In Duration (min)", "Delayed 15+ min (%)", "#A9714B"
     )
   })
   
