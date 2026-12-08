@@ -82,8 +82,8 @@ model_dir_candidates <- model_dir_candidates[dir.exists(model_dir_candidates)]
 model_files <- lapply(
   model_dir_candidates,
   function(path) c(
-    departure = file.path(path, "departure_models.rds"),
-    arrival = file.path(path, "arrival_models.rds")
+    departure = file.path("departure_models.rds"),
+    arrival = file.path("arrival_models.rds")
   )
 )
 complete_model_set <- vapply(
@@ -111,13 +111,13 @@ arrival_models <- readRDS(arr_model_path)
 # Cancellation model: logistic regression saved by cancellation_model.Rmd
 # (coefficients and a date-clustered covariance matrix; no data inside).
 # --------------------------------------------------------------------
-cancel_model_path <- file.path(model_dir, "cancellation_models.rds")
+cancel_model_path <- file.path("cancellation_models.rds")
 cancel_models <- if (file.exists(cancel_model_path)) readRDS(cancel_model_path) else NULL
 
 taxi_model_path_candidates <- c(
-  file.path(model_dir, "taxi_models.rds"),
-  "src/models/taxi_models.rds",
-  "../src/models/taxi_models.rds"
+  file.path("taxi_models.rds"),
+  "./taxi_models.rds",
+  "./taxi_models.rds"
 )
 taxi_model_path_candidates <- taxi_model_path_candidates[file.exists(taxi_model_path_candidates)]
 taxi_models <- if (length(taxi_model_path_candidates)) readRDS(taxi_model_path_candidates[1]) else NULL
@@ -1317,7 +1317,6 @@ ui <- page_sidebar(
 
   conditionalPanel(
     condition = "output.show_results == true",
-    card(class = "sticky-flight-bar", card_body(uiOutput("flight_summary"))),
     navset_underline(
       id = "result_tab",
       nav_panel(
@@ -1558,7 +1557,24 @@ server <- function(input, output, session) {
       ),
       hr(),
       h5("This flight compared with the average"),
-      plotlyOutput("cancel_plot", height = "240px")
+      plotlyOutput("cancel_plot", height = "240px"),
+      accordion(
+        open = FALSE,
+        accordion_panel(
+          "How to interpret these estimates",
+          icon = icon("circle-question"),
+          tags$ul(
+            tags$li(tags$strong("Chance of cancellation: "),
+                    "the model's estimated cancellation probability for this flight, based on its airline, route, and scheduled times."),
+            tags$li(tags$strong("Estimated range: "),
+                    "the 95% confidence interval shows uncertainty in the estimated probability; it is not a range of possible outcomes for the individual flight."),
+            tags$li(tags$strong("Comparison with the average: "),
+                    "places this estimate beside the historical cancellation rate across flights in the data."),
+            tags$li(tags$strong("Historical basis: "),
+                    "based on historical flights from September to December, 2023–2025. Weather and other live disruptions are not known when booking.")
+          )
+        )
+      )
     )
   })
 
