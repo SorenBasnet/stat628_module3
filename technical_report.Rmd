@@ -60,6 +60,9 @@ table caption::before { counter-increment: report-table; content: "Table " count
 ```{r setup, include=FALSE}
 library(tidyverse)
 library(lubridate)
+library(quantreg)
+library(sandwich)
+library(pROC)
 knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, cache = FALSE)
 
 outcome_colors <- c(
@@ -374,6 +377,76 @@ stopifnot(all(value_checks))
 ```
 
 
+```{r model_functions, include=FALSE}
+model_data = data |>
+  mutate(dep_hour=(scheduled_departure_time %/% 100 + scheduled_departure_time %% 100/60) %% 24,
+         arr_hour=(scheduled_arrival_time %/% 100 + scheduled_arrival_time %% 100/60) %% 24,
+         weekday=factor(wday(date, week_start=1), levels=1:7,
+                        labels=c("Mon","Tue","Wed","Thu","Fri","Sat","Sun")),
+         holiday_period=case_when(
+           holiday=="Thanksgiving" & wday(date,week_start=1)<=4 ~ "Thanksgiving before",
+           holiday=="Thanksgiving" ~ "Thanksgiving after",
+           holiday=="Christmas" & day(date)<=25 ~ "Christmas before",
+           holiday=="Christmas" ~ "Christmas after", TRUE ~ as.character(holiday)),
+         holiday_period=factor(holiday_period, levels=c("No","Labor Day",
+           "Thanksgiving before","Thanksgiving after","Christmas before","Christmas after")),
+         dep_sin24=sin(2*pi*dep_hour/24), dep_cos24=cos(2*pi*dep_hour/24),
+         dep_sin12=sin(4*pi*dep_hour/24), dep_cos12=cos(4*pi*dep_hour/24),
+         arr_sin24=sin(2*pi*arr_hour/24), arr_cos24=cos(2*pi*arr_hour/24),
+         arr_sin12=sin(4*pi*arr_hour/24), arr_cos12=cos(4*pi*arr_hour/24))
+time_rhs = "dep_sin24 + dep_cos24 + dep_sin12 + dep_cos12 + arr_sin24 + arr_cos24 + arr_sin12 + arr_cos12"
+cancel_rhs = paste("airline + origin + destination + origin_hub + destination_hub +",time_rhs)
+delay_rhs = paste("airline + origin + destination + origin_hub + destination_hub + weekday + year + holiday_period +",time_rhs)
+taxi_rhs = c(taxi_out=paste("airline * origin + destination + destination_hub +",time_rhs),
+             taxi_in=paste("airline * destination + origin + origin_hub +",time_rhs))
+taus = c(.05,.50,.95)
+fit_probability = function(df, response, rhs, clustered=FALSE) {
+  m = glm(reformulate(rhs,response), data=droplevels(df), family=binomial())
+  stopifnot(m$converged, !anyNA(coef(m)))
+  tt = delete.response(terms(m))
+  attr(tt,".Environment") = baseenv()
+  list(terms=tt, xlevels=m$xlevels, coef_prob=coef(m),
+       vcov_prob=if(clustered) sandwich::vcovCL(m,cluster=df$date,type="HC0") else NULL)
+}
+fit_quantiles = function(df, response, rhs) {
+  tt = terms(reformulate(rhs))
+  attr(tt,".Environment") = baseenv()
+  mf = model.frame(tt, droplevels(df))
+  X = model.matrix(tt,mf)
+  keep = !is.na(lm.fit(X,df[[response]])$coefficients)
+  B = matrix(0,ncol(X),3,dimnames=list(colnames(X),c("q05","q50","q95")))
+  for(k in seq_along(taus))
+    B[keep,k] = quantreg::rq.fit(X[,keep,drop=FALSE],df[[response]],tau=taus[k],method="fn")$coefficients
+  stopifnot(all(is.finite(B)))
+  list(terms=tt,xlevels=.getXlevels(tt,mf),coef=B)
+}
+prediction_matrix = function(mod,df) {
+  model.matrix(mod$terms,model.frame(mod$terms,df,xlev=mod$xlevels))
+}
+predict_probability = function(mod,df) plogis(drop(prediction_matrix(mod,df) %*% mod$coef_prob))
+predict_quantiles = function(mod,df) {
+  B = if(is.null(mod$coef_delay)) mod$coef else mod$coef_delay
+  t(apply(prediction_matrix(mod,df) %*% B,1,sort))
+}
+fit_delay = function(df,response,clustered=FALSE) {
+  df$on_time = df[[response]]<15
+  m = fit_probability(df,"on_time",delay_rhs,clustered)
+  m$coef_delay = fit_quantiles(df,response,delay_rhs)$coef
+  m
+}
+delay_records = function(response) {
+  model_data |> filter(cancelled==0,!is.na(.data[[response]]),
+                       if(response=="arrival_delay") diverted==0 else TRUE)
+}
+score_delay = function(mod,df,response,outcome) {
+  y = df[[response]]; p = predict_probability(mod,df); q = predict_quantiles(mod,df)
+  tibble(Outcome=outcome,Flights=nrow(df),`Observed on time`=mean(y<15),
+         `Predicted on time`=mean(p),`Brier score`=mean((p-(y<15))^2),
+         AUC=as.numeric(pROC::auc(y<15,p,quiet=TRUE)),
+         `Mean abs. error of median (min)`=mean(abs(y-q[,2])),`90% coverage`=mean(y>=q[,1]&y<=q[,3]))
+}
+```
+
 # Introduction
 
 This report studies cancellation and delay risk for flights among major U.S. airports. It estimates outcomes from information available when a flight is planned. It also examines how taxi time relates to delay after a flight is completed.
@@ -684,15 +757,20 @@ Each airline or airport coefficient is selected by the flight's category. For ex
 **Model selection.** We compared the planned-flight regression with an intercept-only baseline using October, November and December 2024, fitting each model only on flights before the month being predicted. The baseline had the lowest average log loss. We retained the regression to describe cancellation-risk differences across planned flights.
 
 ```{r cancellation_results, include=FALSE}
-cancel_bundle = readRDS(file.path("stat628_module3-main", "models", "cancellation_models.rds"))
-cancel_test = data |> filter(date >= as.Date("2025-09-01"))
-cancel_base_rate = data |> filter(date < as.Date("2025-01-01")) |>
-  summarise(p=mean(cancelled)) |> pull(p)
-cancel_auc = 0.6196 # Independent test: September–November 2025.
+cancel_train = model_data |> filter(date<as.Date("2025-01-01"))
+cancel_test = model_data |> filter(date>=as.Date("2025-09-01"))
+cancel_fit = fit_probability(cancel_train,"cancelled",cancel_rhs)
+cancel_test$predicted = predict_probability(cancel_fit,cancel_test)
+cancel_base_rate = mean(cancel_train$cancelled)
+cancel_auc = as.numeric(pROC::auc(cancel_test$cancelled,cancel_test$predicted,quiet=TRUE))
+cancel_loss = function(y,p) {
+  p = pmin(pmax(p,1e-8),1-1e-8)
+  -mean(y*log(p)+(1-y)*log1p(-p))
+}
+cancel_bundle = fit_probability(model_data,"cancelled",cancel_rhs,clustered=TRUE)
+cancel_bundle$validation = list(observed_rate=mean(cancel_test$cancelled),
+  predicted_rate=mean(cancel_test$predicted),log_loss=cancel_loss(cancel_test$cancelled,cancel_test$predicted))
 cancel_b = cancel_bundle$coef_prob
-cancel_loss = function(y, p) -mean(y*log(p)+(1-y)*log(1-p))
-stopifnot(abs(cancel_bundle$validation$observed_rate - mean(cancel_test$cancelled)) < 1e-8)
-
 ```
 
 **Model evaluation.** After selection, we fitted the models using 2023–2024 flights and evaluated them on the independent September–November 2025 test set. Log loss assesses probability predictions, while ROC-AUC measures how well the model ranks flights by risk.
@@ -716,17 +794,19 @@ Table 3 shows that the regression ranked flights better than the baseline (ROC-A
 
 ```{r cancellation_monthly_table}
 cancel_test |>
-  mutate(Month=format(date, "%Y-%m")) |>
-  summarise(Flights=n(), `Observed rate`=mean(cancelled), .by=Month) |>
+  mutate(Month=format(date,"%Y-%m")) |>
+  summarise(Flights=n(),`Observed rate`=mean(cancelled),
+            `Mean predicted rate`=mean(predicted),.by=Month) |>
   arrange(Month) |>
-  mutate(`Observed rate`=scales::percent(`Observed rate`, accuracy=.01),
-         # Monthly predictions from the September–November 2025 test.
-         `Mean predicted rate`=c("0.43%", "0.44%", "0.44%")) |>
-  report_table(caption="Cancellation rates in each 2025 test month", keep_together=TRUE)
+  mutate(across(c(`Observed rate`,`Mean predicted rate`),~scales::percent(.x,accuracy=.01))) |>
+  report_table(caption="Cancellation rates in each 2025 test month",keep_together=TRUE)
 ```
 
 ```{r cancellation_calibration, results='asis'}
-cancel_calibration = read.csv("report_figures/cancellation_calibration.csv")
+cancel_calibration = cancel_test |>
+  mutate(Group=ntile(predicted,10)) |>
+  summarise(Predicted=mean(predicted),Observed=mean(cancelled),.by=Group) |>
+  arrange(Predicted)
 plot_2 = ggplot(cancel_calibration, aes(Predicted, Observed)) +
   geom_abline(slope=1, intercept=0, linetype=2, color=reference_color) +
   geom_line(color=outcome_colors["Cancellation"], linewidth=.75) +
@@ -770,31 +850,35 @@ The models use the same predictors but estimate separate coefficients. Reference
 
 **Model evaluation.** Table 5 summarizes performance in December 2024 using models fitted on earlier flights. This month also contributed to model selection, so it is a validation result rather than an independent test. Lower Brier scores and median prediction errors are better, and the 90% prediction intervals should contain about 90% of observed delays.
 
+```{r fit_delay_models, include=FALSE}
+delay_samples = list(Departure=delay_records("departure_delay"),Arrival=delay_records("arrival_delay"))
+delay_outcomes = c(Departure="departure_delay",Arrival="arrival_delay")
+december_models = imap(delay_samples,~fit_delay(filter(.x,date<as.Date("2024-12-01")),delay_outcomes[[.y]]))
+previous_year_models = imap(delay_samples,~fit_delay(filter(.x,date<as.Date("2025-01-01")),delay_outcomes[[.y]]))
+departure_models = fit_delay(delay_samples$Departure,"departure_delay",clustered=TRUE)
+arrival_models = fit_delay(delay_samples$Arrival,"arrival_delay",clustered=TRUE)
+```
+
 ```{r delay_model_validation}
-validation_models = tibble(
-  Outcome = c("Departure", "Arrival"),
-  Flights = c(26688L, 26630L),
-  `Observed on time` = c("78.9%", "79.7%"),
-  `Predicted on time` = c("83.4%", "82.7%"),
-  `Brier score` = c(0.1600, 0.1552),
-  AUC = c(0.6609, 0.6429),
-  `Median error (min)` = c(17.890, 23.249),
-  `90% coverage` = c("89.7%", "87.9%")
-)
-report_table(validation_models, digits = 3, caption="Departure and arrival validation, December 2024", keep_together=TRUE)
+validation_models = imap_dfr(delay_samples,function(df,outcome) {
+  score_delay(december_models[[outcome]],filter(df,date>=as.Date("2024-12-01"),date<as.Date("2025-01-01")),
+              delay_outcomes[[outcome]],outcome)
+})
+validation_models |>
+  mutate(across(c(`Observed on time`,`Predicted on time`,`90% coverage`),~scales::percent(.x,accuracy=.1))) |>
+  report_table(digits=3,caption="Departure and arrival validation, December 2024",keep_together=TRUE)
 ```
 
 The models rank flights better than a single overall on-time rate, but both overpredict on-time performance in December 2024. Figure 10 shows this overprediction across all ten probability groups for both outcomes; the largest gap is among flights assigned the lowest on-time probabilities. Departure and arrival median errors are about 18 and 23 minutes. The arrival interval misses the 90% coverage target more clearly.
 
 ```{r delay_model_calibration_data, include=FALSE}
-calibration_models = bind_rows(
-  tibble(Outcome = "Departure",
-         Predicted = c(.697,.760,.790,.813,.831,.849,.867,.888,.912,.937),
-         Observed  = c(.584,.692,.734,.770,.783,.814,.840,.862,.888,.923)),
-  tibble(Outcome = "Arrival",
-         Predicted = c(.684,.752,.784,.808,.828,.846,.863,.881,.900,.925),
-         Observed  = c(.614,.705,.747,.792,.805,.832,.842,.859,.875,.904))
-)
+calibration_models = imap_dfr(delay_samples,function(df,outcome) {
+  df = filter(df,date>=as.Date("2024-12-01"),date<as.Date("2025-01-01"))
+  df$Predicted = predict_probability(december_models[[outcome]],df)
+  df |> mutate(Group=ntile(Predicted,10)) |>
+    summarise(Predicted=mean(Predicted),Observed=mean(.data[[delay_outcomes[[outcome]]]]<15),.by=Group) |>
+    mutate(Outcome=outcome)
+})
 ```
 
 The right-skewed distributions in Figure 6 motivate quantile regression.
@@ -818,37 +902,26 @@ Flights on the same date can share disruptions. We therefore calculate odds-rati
 Table 6 reports the independent September–November 2025 test of models fitted on 2023–2024 flights. Because the earlier models had no 2025 year coefficient, the test used the 2024 year level.
 
 ```{r delay_model_2025}
-later_year = tibble(
-  Outcome = rep(c("Departure", "Arrival"), each = 3),
-  Month = rep(c("Sep", "Oct", "Nov"), 2),
-  Flights = c(25253L,27382L,25890L,25191L,27318L,25854L),
-  `Observed on time` = c(.829,.808,.785,.813,.783,.769),
-  `Predicted on time` = c(.845,.844,.844,.844,.841,.840),
-  `90% interval coverage` = c(.867,.876,.843,.888,.891,.857)
-)
+later_year = imap_dfr(delay_samples,function(df,outcome) {
+  df = filter(df,date>=as.Date("2025-09-01"))
+  df$year = factor("2024",levels=previous_year_models[[outcome]]$xlevels$year)
+  p = predict_probability(previous_year_models[[outcome]],df)
+  q = predict_quantiles(previous_year_models[[outcome]],df)
+  df |> mutate(Predicted=p,Covered=.data[[delay_outcomes[[outcome]]]]>=q[,1]&
+                 .data[[delay_outcomes[[outcome]]]]<=q[,3],Month=format(date,"%b")) |>
+    summarise(Flights=n(),`Observed on time`=mean(.data[[delay_outcomes[[outcome]]]]<15),
+              `Predicted on time`=mean(Predicted),`90% interval coverage`=mean(Covered),.by=Month) |>
+    mutate(Outcome=outcome,.before=1) |>
+    arrange(match(Month,c("Sep","Oct","Nov")))
+})
 later_year |>
-  mutate(across(c(`Observed on time`, `Predicted on time`,
-                  `90% interval coverage`), ~ scales::percent(.x, accuracy = .1))) |>
-  report_table(caption="Departure and arrival evaluation, September–November 2025", keep_together=TRUE)
+  mutate(across(c(`Observed on time`,`Predicted on time`,`90% interval coverage`),~scales::percent(.x,accuracy=.1))) |>
+  report_table(caption="Departure and arrival evaluation, September–November 2025",keep_together=TRUE)
 ```
 
 On-time rates fell through fall 2025 while predictions changed little. By November, observed departure and arrival on-time rates were 78.5% and 76.9%, against predictions of 84.4% and 84.0%. The intervals also covered fewer than 90% of delays. The final application models were subsequently refitted on all available flights, including 2025. The results show calibration drift across the 2025 test months.
 
-```{r saved_delay_models, include=FALSE}
-departure_models = readRDS(file.path("stat628_module3-main", "models", "departure_models.rds"))
-arrival_models = readRDS(file.path("stat628_module3-main", "models", "arrival_models.rds"))
-saved_matrix = function(mod, newdata, terms) {
-  mm = model.matrix(mod$terms, model.frame(mod$terms,newdata,xlev=mod$xlevels))
-  stopifnot(all(terms %in% colnames(mm)))
-  mm[,terms,drop=FALSE]
-}
-saved_quantiles = function(mod,newdata) {
-  q = saved_matrix(mod,newdata,rownames(mod$coef_delay)) %*% mod$coef_delay
-  t(apply(q,1,sort))
-}
-saved_probability = function(mod,newdata) {
-  plogis(drop(saved_matrix(mod,newdata,names(mod$coef_prob)) %*% mod$coef_prob))
-}
+```{r delay_model_effects, include=FALSE}
 selected_terms = c("airlineDL", "airlineUA", "origin_hubTRUE",
                    "destination_hubTRUE", "year2025",
                    "holiday_periodChristmas after")
@@ -929,9 +1002,11 @@ taxi_lm = list(
   "Departure delay + taxi times" = lm(arrival_delay ~ departure_delay + taxi_out + taxi_in, data=taxi_decomp, na.action=na.fail))
 stopifnot(all(vapply(taxi_lm, nobs, numeric(1)) == nrow(taxi_decomp)))
 taxi_r2 = vapply(taxi_lm, function(m) summary(m)$r.squared, numeric(1))
-taxi_coef = function(m, term) {
-  b = coef(m)
-  if (term %in% names(b)) sprintf("%.2f", b[[term]]) else "--"
+taxi_cluster_vcov = sandwich::vcovCL(taxi_lm[[3]],cluster=taxi_decomp$date,type="HC0")
+taxi_coef = function(m,term) {
+  b = coef(m)[[term]]
+  se = sqrt(taxi_cluster_vcov[term,term])
+  sprintf("%.2f (95%% CI %.2f–%.2f)",b,b-qnorm(.975)*se,b+qnorm(.975)*se)
 }
 
 ```
@@ -955,21 +1030,39 @@ The airline–origin term combines the airline effect, origin effect, and their 
 
 **Model evaluation.** Table 7 summarizes prediction performance over the six model-selection months. These are selection-period validation results.
 
+```{r fit_taxi_models, include=FALSE}
+taxi_training = model_data |> filter(cancelled==0,diverted==0,!is.na(taxi_out),!is.na(taxi_in)) |> arrange(date)
+taxi_models = setNames(map(names(taxi_rhs),~fit_quantiles(taxi_training,.x,taxi_rhs[[.x]])),names(taxi_rhs))
+taxi_months = as.Date(c("2024-10-01","2024-11-01","2024-12-01","2025-09-01","2025-10-01","2025-11-01"))
+taxi_cv = map_dfr(taxi_months,function(start) {
+  train = filter(taxi_training,date<start)
+  test = filter(taxi_training,date>=start,date<start %m+% months(1))
+  imap_dfr(taxi_rhs,function(rhs,outcome) {
+    q = predict_quantiles(fit_quantiles(train,outcome,rhs),test)
+    base_rhs = if(outcome=="taxi_out") "origin" else "destination"
+    base_q = predict_quantiles(fit_quantiles(train,outcome,base_rhs),test)
+    y = test[[outcome]]
+    pinball = function(pred) mean(map_dbl(seq_along(taus),function(k) {
+      u = y-pred[,k]; mean(pmax(taus[k]*u,(taus[k]-1)*u))
+    }))
+    tibble(Outcome=if(outcome=="taxi_out") "Taxi-out" else "Taxi-in",Month=start,
+      Loss=pinball(q),Baseline=pinball(base_q),Error=mean(abs(y-q[,2])),
+      Coverage=mean(y>=q[,1]&y<=q[,3]),Width=mean(q[,3]-q[,1]))
+  })
+})
+```
+
 ```{r taxi_prediction_validation}
-taxi_validation = tibble(
-  Outcome=c("Out", "In"),
-  `Mean pinball loss`=c(1.571, 1.165),
-  `Median prediction error (min)`=c(5.617, 4.061),
-  `90% range coverage`=c("89.1%", "88.6%"),
-  `Gain over airport-only model`=c("3.1%", "3.5%")
-)
-report_table(taxi_validation, digits=3, caption="Taxi-time rolling comparison across six forward months", keep_together=TRUE)
+taxi_validation = taxi_cv |>
+  summarise(`Mean pinball loss`=mean(Loss),`Mean abs. error of median (min)`=mean(Error),
+            `90% range coverage`=scales::percent(mean(Coverage),accuracy=.1),
+            `Gain over airport-only model`=scales::percent(1-mean(Loss)/mean(Baseline),accuracy=.1),.by=Outcome)
+report_table(taxi_validation,digits=3,caption="Taxi-time rolling comparison across six forward months",keep_together=TRUE)
 ```
 
 The 5th–95th percentile ranges cover close to 90% of observed taxi times, but their widths are about 23 minutes for taxi-out and 16 minutes for taxi-in. Coverage varies from 86.0% to 91.1% by airport and is lowest for taxi-in at DFW.
 
 ```{r taxi_example_prediction, include=FALSE}
-taxi_models = readRDS(file.path("stat628_module3-main", "src", "models", "taxi_models.rds"))
 taxi_example = tibble(
   airline="AA", origin="DFW", destination="LAX",
   origin_hub=TRUE, destination_hub=TRUE,
@@ -990,8 +1083,8 @@ taxi_in_q = taxi_quantiles(taxi_models$taxi_in, taxi_example)
 ```{r taxi_prediction_intervals, include=FALSE}
 example_weekday = if ("Wed" %in% departure_models$xlevels$weekday) "Wed" else "Wednesday"
 example_delay = taxi_example |> mutate(weekday=example_weekday,year="2025",holiday_period="No")
-dep_example_q = as.numeric(saved_quantiles(departure_models,example_delay))
-arr_example_q = as.numeric(saved_quantiles(arrival_models,example_delay))
+dep_example_q = as.numeric(predict_quantiles(departure_models,example_delay))
+arr_example_q = as.numeric(predict_quantiles(arrival_models,example_delay))
 interval_values = bind_rows(
   tibble(Stage="Departure",Group="Delay",Lower=dep_example_q[1],Median=dep_example_q[2],Upper=dep_example_q[3]),
   tibble(Stage="Arrival",Group="Delay",Lower=arr_example_q[1],Median=arr_example_q[2],Upper=arr_example_q[3]),
@@ -1169,9 +1262,9 @@ time_points = map2_dfr(list(departure_models,arrival_models),c("Departure","Arri
   col = if(outcome=="Departure") "departure_delay" else "arrival_delay"
   flights = time_observations |> filter(!is.na(.data[[col]]))
   for(v in names(mod$xlevels)) stopifnot(all(as.character(flights[[v]]) %in% mod$xlevels[[v]]))
-  q = saved_quantiles(mod,flights)
+  q = predict_quantiles(mod,flights)
   tibble(dep_hour=flights$dep_hour,Hour=floor(flights$dep_hour),Outcome=outcome,
-         Delay=flights[[col]],Probability=saved_probability(mod,flights),
+         Delay=flights[[col]],Probability=predict_probability(mod,flights),
          `5th`=q[,1],Median=q[,2],`95th`=q[,3])
 })
 stopifnot(nrow(time_points)==sum(!is.na(data$departure_delay))+sum(!is.na(data$arrival_delay)))
@@ -1293,7 +1386,7 @@ report_figures(list(plot_14, plot_15),
     "Mean arrival delay by ten-minute taxi-in group."))
 ```
 
-Across the same `r format(nrow(taxi_decomp), big.mark=",")` completed flights, the in-sample $R^2$ is `r scales::percent(taxi_r2[1], accuracy=.1)` for taxi times alone, `r scales::percent(taxi_r2[2], accuracy=.1)` for departure delay alone, and `r scales::percent(taxi_r2[3], accuracy=.1)` for both together. After adjustment for departure delay, each additional minute of taxi-out and taxi-in is associated with `r taxi_coef(taxi_lm[[3]],"taxi_out")` and `r taxi_coef(taxi_lm[[3]],"taxi_in")` additional minutes of arrival delay, respectively, with the other included terms fixed. Adding both taxi times to departure delay increases the in-sample $R^2$ by `r sprintf("%.1f",100*(taxi_r2[3]-taxi_r2[2]))` percentage points and accounts for `r scales::percent((taxi_r2[3]-taxi_r2[2])/(1-taxi_r2[2]),accuracy=.1)` of the previously unexplained variation. The time decomposition additionally accounts for air time and scheduled duration.
+Across the same `r format(nrow(taxi_decomp), big.mark=",")` completed flights, the in-sample $R^2$ is `r scales::percent(taxi_r2[1], accuracy=.1)` for taxi times alone, `r scales::percent(taxi_r2[2], accuracy=.1)` for departure delay alone, and `r scales::percent(taxi_r2[3], accuracy=.1)` for both together. After adjustment for departure delay, each additional minute of taxi-out and taxi-in is associated with `r taxi_coef(taxi_lm[[3]],"taxi_out")` and `r taxi_coef(taxi_lm[[3]],"taxi_in")` additional minutes of arrival delay, respectively, holding the other terms fixed and using standard errors clustered by flight date. Adding both taxi times to departure delay increases the in-sample $R^2$ by `r sprintf("%.1f",100*(taxi_r2[3]-taxi_r2[2]))` percentage points and accounts for `r scales::percent((taxi_r2[3]-taxi_r2[2])/(1-taxi_r2[2]),accuracy=.1)` of the previously unexplained variation. The time decomposition additionally accounts for air time and scheduled duration.
 
 
 # Conclusion
@@ -1305,6 +1398,8 @@ Across the same `r format(nrow(taxi_decomp), big.mark=",")` completed flights, t
 **Conclusion 3.** Allow for uncertainty during the trip, even after an on-time gate departure.
 
 **Conclusion 4.** Use schedule-based estimates alongside current operating information. In the 2025 test, observed cancellation and delay rates exceeded model predictions.
+
+In the September–November 2025 test, the predicted cancellation rate was `r scales::percent(cancel_bundle$validation$predicted_rate,accuracy=.01)`, compared with `r scales::percent(mean(cancel_test$cancelled),accuracy=.01)` observed. On-time probabilities exceeded observed rates, and the nominal 90% delay intervals covered `r sprintf("%.1f–%.1f%%",100*min(later_year[["90% interval coverage"]]),100*max(later_year[["90% interval coverage"]]))` of flights across the test months.
 
 These observational comparisons describe associations among the recorded flight characteristics. Weather-attributed delay records describe completed flights rather than pre-flight weather conditions. Airport coefficients capture fixed airport characteristics, including elevation.
 
